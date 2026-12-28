@@ -574,6 +574,69 @@ fn images_can_be_pasted() {
     assert_eq!(ui.read("CPU/T.md"), "/no/such.png");
 }
 
+fn option(title: &str) -> usize {
+    rubsidian::settings::OPTIONS.iter().position(|o| o.title == title).unwrap()
+}
+
+#[test]
+fn settings_change_how_the_app_works() {
+    let mut ui = Ui::new(false, true);
+    ui.run(note("Reference/Formatting.md"));
+    ui.keys("ctrl-,");
+    ui.shot("dark-settings");
+    // The sections are in the list on the left, see the screenshot.
+    ui.click(300., 265., MouseButton::Left);
+    ui.shot("dark-settings-images");
+    ui.run(Cmd::Set(option("Save pasted images in"), 3));
+    ui.run(Cmd::Set(option("Name pasted images"), 1));
+    ui.run(Cmd::Set(option("Save pasted images as"), 1));
+    ui.run(Cmd::Set(option("Link pasted images as"), 1));
+    ui.shot("dark-settings-folder");
+    // The folder is the second row now.
+    ui.click(900., 264., MouseButton::Left);
+    ui.keys("ctrl-a");
+    ui.type_text("../x");
+    ui.shot("dark-settings-wrong");
+    ui.keys("ctrl-a");
+    ui.type_text("pics");
+    ui.click(900., 203., MouseButton::Left);
+    ui.shot("dark-settings-menu");
+    ui.keys("escape escape");
+    ui.shot("dark-settings-closed");
+
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture(40, 30, [90, 170, 120, 255]).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    ui.run(Cmd::CreateNamed("Sub/T".into()));
+    ui.copy_item(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes.into_inner())));
+    ui.keys("ctrl-v");
+    ui.wait(600);
+    let names = ui.pasted("Sub/pics");
+    assert!(names.len() == 1 && names[0].starts_with("T 20") && names[0].ends_with(".webp"), "{names:?}");
+    let saved = image::open(ui.dir.path().join("Sub/pics").join(&names[0])).unwrap().to_rgba8();
+    assert_eq!((saved.dimensions(), saved.get_pixel(5, 5).0), ((40, 30), [90, 170, 120, 255]));
+    assert!(ui.read("Sub/T.md").contains("](pics/T%2020"), "{}", ui.read("Sub/T.md"));
+
+    // Reading view: typing into an opened note does nothing, new notes still take text.
+    ui.run(Cmd::Set(option("Open notes in"), 2));
+    let before = ui.read("Welcome.md");
+    ui.run(note("Welcome.md"));
+    ui.type_text("x");
+    ui.wait(600);
+    assert_eq!(ui.read("Welcome.md"), before);
+    ui.run(Cmd::CreateNamed("New".into()));
+    ui.type_text("x");
+    ui.wait(600);
+    assert_eq!(ui.read("New.md"), "x");
+
+    ui.run(Cmd::Set(option("Open notes in"), 1));
+    ui.run(Cmd::Set(option("Text size"), 22));
+    ui.run(Cmd::Set(option("Limit line length"), 0));
+    ui.run(Cmd::Set(option("Theme"), 1));
+    ui.run(note("Reference/Formatting.md"));
+    ui.keys("pagedown");
+    ui.shot("light-big");
+}
+
 #[test]
 fn backspace_takes_off_list_markers() {
     let mut ui = open_text("- one\n    - two\n- [ ] three");

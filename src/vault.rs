@@ -195,17 +195,17 @@ impl Vault {
         self.shared_setting("useMarkdownLinks").and_then(|v| v.as_bool()) != Some(true)
     }
 
-    /// The folder new attachments of the note `from` belong in.
-    fn attachment_folder(&self, from: &Path) -> PathBuf {
+    /// The folder new attachments of the note `from` belong in, going by the vault.
+    pub fn attachment_folder(&self, from: &Path) -> PathBuf {
         let setting = self.shared_setting("attachmentFolderPath");
         let folder = setting.as_ref().and_then(|v| v.as_str()).unwrap_or("Attachments");
         let start = if folder.starts_with('.') { from } else { Path::new("") };
         beside(start, folder.trim_start_matches('/')).unwrap_or_default()
     }
 
-    /// Stores a file next to the vault's other attachments. Returns its path in the vault.
-    pub fn add_attachment(&self, from: &Path, name: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let path = self.free_path(&self.attachment_folder(from), name, &format!(".{ext}"));
+    /// Stores a file in `folder` without overwriting any. Returns its path in the vault.
+    pub fn add_attachment(&self, folder: &Path, name: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let path = self.free_path(folder, name, &format!(".{ext}"));
         self.create_file(&path, bytes)?;
         Ok(path)
     }
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(v.resolve_file(note, "../../../../etc/passwd"), None);
         assert_eq!(v.resolve_from(note, "../b.md#x"), Some("CPU/b.md".into()));
         assert!(!v.prefers_wikilinks());
-        let added = v.add_attachment(note, "My pic (1)", "png", b"x").unwrap();
+        let added = v.add_attachment(&v.attachment_folder(note), "My pic (1)", "png", b"x").unwrap();
         assert_eq!(added, Path::new("Files/Attachments/My pic (1) 1.png"));
         v = Vault::scan(dir.path(), None);
         assert!(v.files.contains(&added));

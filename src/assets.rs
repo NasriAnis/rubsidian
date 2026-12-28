@@ -17,7 +17,7 @@ icons!(
     "code", "copy",
     "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
     "folder-open", "folder-plus", "info", "lightbulb", "link", "list", "logo", "minus", "moon",
-    "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "scissors", "search", "square",
+    "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "scissors", "search", "settings", "square",
     "square-pen", "sun", "table", "terminal", "trash", "triangle-alert", "x",
 );
 

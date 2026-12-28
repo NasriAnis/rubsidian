@@ -347,6 +347,8 @@ pub struct Editor {
     pub placeholder: SharedString,
     /// Reading view: nothing is editable and no Markdown syntax shows.
     pub reading: bool,
+    /// Text size relative to the usual one.
+    pub zoom: f32,
     pub scroll: ScrollHandle,
     /// Where the scrollbar thumb was grabbed, while it is dragged.
     pub grab: Grab,
@@ -406,6 +408,7 @@ impl Editor {
             mode,
             placeholder: "".into(),
             reading: false,
+            zoom: 1.,
             scroll: ScrollHandle::new(),
             grab: Grab::default(),
             links: None,
@@ -1229,7 +1232,7 @@ impl Editor {
         for (index, selection) in rows {
             let line = markdown::parse(self.line_text(index), index, ctx, selection, false, &|_| true);
             let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
-            let shaped = window.text_system().shape_line(line.text.clone().into(), TABLE_FONT, &runs, None);
+            let shaped = window.text_system().shape_line(line.text.clone().into(), TABLE_FONT * self.zoom, &runs, None);
             for (column, cell) in line.cells.iter().enumerate() {
                 let span = |from: usize, to: usize| shaped.x_for_index(to) - shaped.x_for_index(from);
                 natural[column] = natural[column].max(span(cell.start, cell.end));
@@ -1304,6 +1307,10 @@ impl Editor {
             x += px(26. + line.level as f32 * 26.);
             below += px(3.);
         }
+        font_size *= self.zoom;
+        if line.kind != Kind::TableRule {
+            line_height *= self.zoom;
+        }
         let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
         let mut pieces = Vec::new();
         if let Kind::TableRow { .. } = line.kind {
@@ -1329,7 +1336,7 @@ impl Editor {
                 row.height = px(0.);
             }
             if let Some(formula) = &row.line.display {
-                let full = px(17.);
+                let full = px(17.) * self.zoom;
                 let size = full * (width / formula.width(full).max(px(1.))).min(1.);
                 row.height += formula.ascent(size) + formula.descent(size) + px(24.);
                 row.display = Some(size);
@@ -2109,7 +2116,7 @@ fn paint_backdrop(
         }
         Some(Marker::Number(number)) => {
             let run = text_run(number.len(), flag::MUTED, &Kind::Text, theme);
-            let label = window.text_system().shape_line(number.clone().into(), px(16.), &[run], None);
+            let label = window.text_system().shape_line(number.clone().into(), row.font_size, &[run], None);
             let at = bounds.origin + point(row.x - px(7.) - label.width(), text_top);
             label.paint(at, row.line_height, TextAlign::Left, None, window, cx).ok();
         }

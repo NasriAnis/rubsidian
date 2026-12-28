@@ -15,6 +15,7 @@ the look, icon and name are its own.
 - `[[links]]` with completion, tags, tasks, callouts, code, tables, images, properties
 - Tables edited in place: Tab and Enter move between cells and add rows, right-click adds or deletes rows and columns
 - Images from `![[wikilinks]]` and `![Markdown](links.png)`; Ctrl+V pastes them, saved where the vault's Obsidian settings say, or in `Attachments`
+- Settings with Ctrl+, for the theme, default view, text size, daily notes and how images are saved
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
 

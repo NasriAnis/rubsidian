@@ -1,11 +1,12 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
 use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, popup_shadow};
 use crate::markdown::{self, Target};
+pub use crate::settings::Settings;
+use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, OPTIONS, OpenIn, valid_folder};
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
 use crate::vault::{self, Mention, Note, Vault, stem};
 use gpui::{prelude::*, *};
-use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -46,6 +47,11 @@ pub enum Cmd {
     CopyLink(PathBuf),
     CollapseAll,
     Save,
+    Settings,
+    /// Gives an entry of `OPTIONS` a value.
+    Set(usize, usize),
+    /// Close whatever is in front.
+    Dismiss,
     /// Something for the open note's editor to do.
     Editor(Op),
 }
@@ -68,6 +74,8 @@ const KEYS: &[(&str, Cmd)] = &[
     ("secondary-e", Cmd::ToggleReading),
     ("secondary-s", Cmd::Save),
     ("f2", Cmd::RenameCurrent),
+    ("secondary-,", Cmd::Settings),
+    ("escape", Cmd::Dismiss),
 ];
 
 /// What the command palette offers.
@@ -89,6 +97,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Delete this note", Cmd::DeleteCurrent),
     ("Collapse all folders", Cmd::CollapseAll),
     ("Open another vault", Cmd::OpenVault),
+    ("Open settings", Cmd::Settings),
     ("Insert a table", Cmd::Editor(Op::InsertTable)),
 ];
 
@@ -104,43 +113,6 @@ fn shortcut(cmd: &Cmd) -> Option<String> {
         part => part[..1].to_uppercase() + &part[1..],
     });
     Some(parts.collect::<Vec<String>>().join("+"))
-}
-
-/// Remembered between runs.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default)]
-pub struct Settings {
-    pub vault: Option<PathBuf>,
-    pub light: bool,
-    pub tabs: Vec<PathBuf>,
-    pub active: usize,
-    pub left: f32,
-    pub right: f32,
-    /// How pasted images are linked. Unset, the vault decides.
-    pub image_wikilinks: Option<bool>,
-    #[serde(skip)]
-    pub file: Option<PathBuf>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { vault: None, light: false, tabs: vec![], active: 0, left: 270., right: 270., image_wikilinks: None, file: None }
-    }
-}
-
-impl Settings {
-    pub fn load(file: PathBuf) -> Self {
-        let read = std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok());
-        Settings { file: Some(file), ..read.unwrap_or_default() }
-    }
-
-    fn save(&self) {
-        let Some(file) = &self.file else { return };
-        if let (Some(dir), Ok(text)) = (file.parent(), serde_json::to_string_pretty(self)) {
-            std::fs::create_dir_all(dir).ok();
-            vault::write_atomic(file, &text).ok();
-        }
-    }
 }
 
 struct Tab {
@@ -192,6 +164,14 @@ struct Picker {
     _subscription: Subscription,
 }
 
+/// The open settings window.
+struct Panel {
+    section: &'static str,
+    /// Text fields, by index in `OPTIONS`.
+    fields: Vec<(usize, Entity<Editor>, Subscription)>,
+    scroll: ScrollHandle,
+}
+
 struct Menu {
     at: Point<Pixels>,
     items: Vec<(&'static str, &'static str, Cmd)>,
@@ -240,6 +220,7 @@ pub struct Workspace {
     outline: Vec<(usize, usize, String)>,
     stats: (usize, usize),
     picker: Option<Picker>,
+    panel: Option<Panel>,
     menu: Option<Menu>,
     renaming: Option<Renaming>,
     toast: Option<SharedString>,
@@ -330,6 +311,7 @@ impl Workspace {
             outline: vec![],
             stats: (0, 0),
             picker: None,
+            panel: None,
             menu: None,
             renaming: None,
             toast: None,
@@ -340,7 +322,7 @@ impl Workspace {
         };
         if let Some(root) = settings.vault.filter(|root| root.is_dir()) {
             this.open_vault(root, window, cx);
-            for path in &settings.tabs {
+            for path in settings.tabs.iter().filter(|_| settings.reopen) {
                 if this.vault().notes.contains_key(path) {
                     this.open(path, true, window, cx);
                 }
@@ -515,9 +497,11 @@ impl Workspace {
                 found.into_iter().take(8).map(|(_, p)| vault.link_text(p)).collect()
             }),
         };
+        let zoom = self.zoom();
         let body = cx.new(|cx| {
             let mut body = Editor::new(Mode::Document, &text, window, cx);
             body.links = Some(Rc::new(links));
+            body.zoom = zoom;
             body
         });
         let subscriptions = vec![
@@ -536,6 +520,7 @@ impl Workspace {
             cx.subscribe_in(&body, window, move |this, _, event, window, cx| match event {
                 Event::Changed => this.edited(id, cx),
                 Event::Open { target, new_tab } => this.follow(target.clone(), *new_tab, window, cx),
+                Event::Cancel => this.run(Cmd::Dismiss, window, cx),
                 Event::Attach(images) => this.attach(id, images, cx),
                 Event::Menu(at) => {
                     let items = this.text_menu(cx);
@@ -564,6 +549,12 @@ impl Workspace {
             return self.activate(index, window, cx);
         }
         let Some(mut tab) = self.make_tab(Some(path.to_path_buf()), window, cx) else { return };
+        let reading = match self.settings.open_in {
+            OpenIn::Same => self.tabs.get(self.active).is_some_and(|t| t.body.read(cx).reading),
+            OpenIn::Editing => false,
+            OpenIn::Reading => true,
+        };
+        tab.body.update(cx, |body, _| body.reading = reading);
         if new_tab || self.tabs.is_empty() {
             let at = (self.active + 1).min(self.tabs.len());
             self.tabs.insert(at, tab);
@@ -575,8 +566,6 @@ impl Workspace {
         let old = &self.tabs[self.active];
         tab.back = old.back.clone();
         tab.back.extend(old.path.clone());
-        let reading = old.body.read(cx).reading;
-        tab.body.update(cx, |body, _| body.reading = reading);
         self.tabs[self.active] = tab;
         self.active_changed(window, cx);
     }
@@ -692,18 +681,36 @@ impl Workspace {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
         let (Some(note), body) = (tab.path.clone(), tab.body.clone()) else { return };
         let vault = self.vault();
-        let name = chrono::Local::now().format("Pasted image %Y%m%d%H%M%S").to_string();
+        let folder = {
+            let own = PathBuf::from(&self.settings.image_folder);
+            let beside = note.parent().unwrap_or(Path::new("")).to_path_buf();
+            match self.settings.image_place {
+                ImagePlace::Vault => vault.attachment_folder(&note),
+                ImagePlace::Folder => own,
+                ImagePlace::BesideNote => beside,
+                ImagePlace::UnderNote => beside.join(own),
+            }
+        };
+        let start = match self.settings.image_name {
+            ImageName::Date => "Pasted image".to_string(),
+            ImageName::NoteAndDate => stem(&note),
+        };
+        let name = format!("{start} {}", chrono::Local::now().format("%Y%m%d%H%M%S"));
         let mut added = Vec::new();
         for image in images {
             let path = match image {
-                Attachment::Data { ext, bytes } => vault.add_attachment(&note, &name, ext, bytes),
+                Attachment::Data { ext, bytes } => {
+                    let converted = convert_image(ext, bytes, self.settings.image_format);
+                    let (ext, bytes) = converted.as_ref().map_or((*ext, bytes), |(ext, bytes)| (*ext, bytes));
+                    vault.add_attachment(&folder, &name, ext, bytes)
+                }
                 Attachment::File(file) => match file.strip_prefix(&vault.root) {
                     // Already here: link to it where it is.
                     Ok(path) => Ok(path.to_path_buf()),
                     Err(_) => {
                         let ext = file.extension().unwrap_or_default().to_string_lossy();
                         let bytes = std::fs::read(file).map_err(Into::into);
-                        bytes.and_then(|bytes| vault.add_attachment(&note, &stem(file), &ext, &bytes))
+                        bytes.and_then(|bytes| vault.add_attachment(&folder, &stem(file), &ext, &bytes))
                     }
                 },
             };
@@ -727,13 +734,27 @@ impl Workspace {
             return self.say(format!("“{name}” cannot be used as a note name"), cx);
         }
         let path = PathBuf::from(format!("{name}.md"));
-        if !self.vault().root.join(&path).exists() {
+        let new = !self.vault().root.join(&path).exists();
+        if new {
             if let Err(error) = self.vault().create_note(&path, "") {
                 return self.say(format!("Could not create the note: {error}"), cx);
             }
             self.rescan(cx);
         }
         self.open(&path, new_tab, window, cx);
+        if new {
+            self.start_editing(cx);
+        }
+    }
+
+    /// New notes are for writing, whatever view others open in.
+    fn start_editing(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.body.update(cx, |body, cx| {
+                body.reading = false;
+                cx.notify();
+            });
+        }
     }
 
     fn new_note(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -746,6 +767,7 @@ impl Workspace {
         }
         self.rescan(cx);
         self.open(&path, false, window, cx);
+        self.start_editing(cx);
         if let Some(tab) = self.tabs.get(self.active) {
             let title = tab.title.clone();
             title.update(cx, |title, cx| title.select_all(cx));
@@ -981,7 +1003,13 @@ impl Workspace {
     // ---- commands ---------------------------------------------------------
 
     pub fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        if self.menu.take().is_some() && cmd == Cmd::Dismiss {
+            return cx.notify();
+        }
+        let panel = self.panel.is_some();
+        if !matches!(cmd, Cmd::Set(..) | Cmd::Settings) {
+            self.panel = None;
+        }
         if self.picker.take().is_some() {
             self.focus_active(window, cx);
         }
@@ -1074,26 +1102,33 @@ impl Workspace {
             }
             Cmd::ToggleTheme => {
                 self.settings.light = !self.settings.light;
-                let mono = Theme::get(cx).mono.clone();
-                cx.set_global(Theme::new(!self.settings.light, mono));
-                for tab in &self.tabs {
-                    tab.body.update(cx, |body, cx| body.refresh(cx));
-                }
-                window.refresh();
-                self.settings.save();
+                self.apply_settings(window, cx);
             }
             Cmd::ToggleImageLinks => {
-                self.image_wikilinks = !self.image_wikilinks;
-                self.settings.image_wikilinks = Some(self.image_wikilinks);
-                self.settings.save();
+                self.settings.image_wikilinks = Some(!self.image_wikilinks);
+                self.apply_settings(window, cx);
                 let example = if self.image_wikilinks { "![[image.png]]" } else { "![image](path/image.png)" };
                 self.say(format!("Pasted images are now linked as {example}"), cx);
             }
+            Cmd::Settings => self.open_settings(window, cx),
+            Cmd::Set(option, value) => {
+                match &OPTIONS[option].control {
+                    Control::Switch(_, set) => set(&mut self.settings, value == 1),
+                    Control::Choice(_, _, set) | Control::Number(_, _, set) => set(&mut self.settings, value),
+                    Control::Folder(..) => {}
+                }
+                self.apply_settings(window, cx);
+            }
+            Cmd::Dismiss if panel => self.focus_active(window, cx),
             Cmd::DailyNote if self.has_vault() => {
                 let name = chrono::Local::now().format("%Y-%m-%d").to_string();
                 match self.vault().resolve(&name) {
                     Some(path) => self.open(&path, false, window, cx),
-                    None => self.create_named(&name, false, window, cx),
+                    None => {
+                        let folder = &self.settings.daily_folder;
+                        let name = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+                        self.create_named(&name, false, window, cx)
+                    }
                 }
             }
             Cmd::Rename(path) => self.start_rename(path, window, cx),
@@ -1120,6 +1155,56 @@ impl Workspace {
             Cmd::Save => self.save_all(cx),
             _ => {}
         }
+        cx.notify();
+    }
+
+    fn zoom(&self) -> f32 {
+        self.settings.text_size as f32 / 16.
+    }
+
+    /// Stores the settings and brings everything on screen in line with them.
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.save();
+        self.image_wikilinks = self.settings.image_wikilinks.unwrap_or_else(|| self.vault().prefers_wikilinks());
+        let mono = Theme::get(cx).mono.clone();
+        cx.set_global(Theme::new(!self.settings.light, mono));
+        let zoom = self.zoom();
+        for tab in &self.tabs {
+            tab.body.update(cx, |body, cx| {
+                body.zoom = zoom;
+                body.refresh(cx);
+            });
+        }
+        window.refresh();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fields = Vec::new();
+        for (option, setting) in OPTIONS.iter().enumerate() {
+            let Control::Folder(empty, get, set) = &setting.control else { continue };
+            let (text, set) = (get(&self.settings), *set);
+            let field = cx.new(|cx| {
+                let mut field = Editor::new(Mode::Field, &text, window, cx);
+                field.placeholder = (*empty).into();
+                field
+            });
+            let subscription = cx.subscribe_in(&field, window, move |this, field, event, window, cx| match event {
+                Event::Changed => {
+                    let text = field.read(cx).text().trim().trim_end_matches('/').to_string();
+                    if valid_folder(&text) {
+                        set(&mut this.settings, text);
+                        this.settings.save();
+                    }
+                    cx.notify();
+                }
+                Event::Submit => window.focus(&this.focus, cx),
+                Event::Cancel => this.run(Cmd::Dismiss, window, cx),
+                _ => {}
+            });
+            fields.push((option, field, subscription));
+        }
+        self.panel = Some(Panel { section: OPTIONS[0].section, fields, scroll: ScrollHandle::new() });
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1323,6 +1408,7 @@ impl Workspace {
             .child(self.button("terminal", "Commands", false, Cmd::Palette, cx))
             .child(div().flex_1())
             .child(self.button("folder-input", "Open another vault", false, Cmd::OpenVault, cx))
+            .child(self.button("settings", "Settings", self.panel.is_some(), Cmd::Settings, cx))
             .child(self.button(if theme.dark { "sun" } else { "moon" }, "Light or dark", false, Cmd::ToggleTheme, cx))
     }
 
@@ -1898,7 +1984,7 @@ impl Workspace {
                                 div()
                                     .mx_auto()
                                     .w_full()
-                                    .max_w(px(780.))
+                                    .when(self.settings.narrow, |d| d.max_w(px(780.).max(px(700. * self.zoom() + 80.))))
                                     .px(px(40.))
                                     .pt(px(28.))
                                     .pb(px(220.))
@@ -2059,13 +2145,226 @@ impl Workspace {
             )
     }
 
+    fn render_settings(&self, panel: &Panel, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let mut sections: Vec<&'static str> = OPTIONS.iter().map(|o| o.section).collect();
+        sections.dedup();
+        let rows = OPTIONS.iter().enumerate().filter(|(_, o)| o.section == panel.section && (o.shown)(&self.settings));
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme.shadow.opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.run(Cmd::Dismiss, window, cx);
+                window.prevent_default();
+            }))
+            .child(
+                div()
+                    .id("settings")
+                    .occlude()
+                    .w(relative(0.92))
+                    .max_w(px(780.))
+                    .h(relative(0.85))
+                    .max_h(px(560.))
+                    .flex()
+                    .overflow_hidden()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.raised)
+                    .shadow(vec![popup_shadow(theme)])
+                    // A click beside a field leaves it.
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .w(px(170.))
+                            .flex_none()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .bg(theme.panel)
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .child(div().px_2().pb_2().font_weight(FontWeight::SEMIBOLD).child("Settings"))
+                            .children(sections.into_iter().map(|section| {
+                                let on = section == panel.section;
+                                div()
+                                    .id(section)
+                                    .h(px(32.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .text_color(if on { theme.text } else { theme.muted })
+                                    .when(on, |d| d.bg(theme.accent_soft))
+                                    .hover(|d| d.bg(theme.hover))
+                                    .child(section)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(panel) = &mut this.panel {
+                                            panel.section = section;
+                                            panel.scroll = ScrollHandle::new();
+                                        }
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .pl_6()
+                                    .pr_3()
+                                    .pt_3()
+                                    .pb_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(panel.section)
+                                    .child(self.button("x", "Close", false, Cmd::Dismiss, cx)),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-rows")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&panel.scroll)
+                                    .px_6()
+                                    .pb_4()
+                                    .children(rows.map(|(i, setting)| {
+                                        div()
+                                            .py_3()
+                                            .flex()
+                                            .items_center()
+                                            .gap_4()
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div().flex_1().min_w_0().child(setting.title).when(
+                                                    !setting.help.is_empty(),
+                                                    |d| {
+                                                        let help = div().text_size(px(12.5)).text_color(theme.muted);
+                                                        d.child(help.child(setting.help))
+                                                    },
+                                                ),
+                                            )
+                                            .child(self.render_control(i, panel, cx))
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_control(&self, option: usize, panel: &Panel, cx: &Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let frame = || {
+            div().h(px(30.)).flex_none().flex().items_center().rounded_md().border_1().border_color(theme.border).bg(theme.bg)
+        };
+        match &OPTIONS[option].control {
+            Control::Switch(get, _) => {
+                let on = get(&self.settings);
+                div()
+                    .id(("switch", option))
+                    .w(px(38.))
+                    .h(px(22.))
+                    .flex_none()
+                    .p(px(3.))
+                    .flex()
+                    .when(on, |d| d.justify_end())
+                    .rounded_full()
+                    .bg(if on { theme.accent } else { theme.faint })
+                    .child(div().size(px(16.)).rounded_full().bg(theme.on_accent))
+                    .on_click(cx.listener(move |this, _, window, cx| this.run(Cmd::Set(option, !on as usize), window, cx)))
+                    .into_any_element()
+            }
+            Control::Choice(labels, get, _) => {
+                let (labels, chosen) = (*labels, get(&self.settings));
+                frame()
+                    .id(("choice", option))
+                    .pl_3()
+                    .pr_2()
+                    .gap_2()
+                    .hover(|d| d.bg(theme.hover))
+                    .child(labels[chosen])
+                    .child(icon("chevron-down", 14., theme.muted))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        let item = |(i, label): (usize, &&'static str)| {
+                            (if i == chosen { "check" } else { "" }, *label, Cmd::Set(option, i))
+                        };
+                        this.open_menu(event.position(), labels.iter().enumerate().map(item).collect(), cx);
+                    }))
+                    .into_any_element()
+            }
+            Control::Number(range, get, _) => {
+                let value = get(&self.settings);
+                let step = |name: &'static str, to: usize| {
+                    let usable = range.contains(&to);
+                    div()
+                        .id((name, option))
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!usable, |d| d.opacity(0.3))
+                        .hover(|d| d.bg(theme.hover))
+                        .child(icon(name, 14., theme.muted))
+                        .when(usable, |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| this.run(Cmd::Set(option, to), window, cx)))
+                        })
+                };
+                frame()
+                    .child(step("minus", value - 1))
+                    .child(div().w(px(32.)).flex().justify_center().child(value.to_string()))
+                    .child(step("plus", value + 1))
+                    .into_any_element()
+            }
+            Control::Folder(..) => {
+                let Some((_, field, _)) = panel.fields.iter().find(|(i, ..)| *i == option) else {
+                    return div().into_any_element();
+                };
+                let valid = valid_folder(field.read(cx).text().trim().trim_end_matches('/'));
+                div()
+                    .flex_none()
+                    .child(
+                        frame()
+                            .w(px(230.))
+                            .px_2()
+                            .when(!valid, |d| d.border_color(theme.danger))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(div().flex_1().min_w_0().child(field.clone())),
+                    )
+                    .when(!valid, |d| {
+                        let note = div().pt_1().text_size(px(12.)).text_color(theme.danger);
+                        d.child(note.child("Not a folder name that works"))
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
     fn render_menu(&self, menu: &Menu, cx: &Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         deferred(
             anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(
                 div()
                     .occlude()
-                    .w(px(190.))
+                    .min_w(px(190.))
                     .p_1()
                     .rounded_lg()
                     .border_1()
@@ -2090,7 +2389,8 @@ impl Workspace {
                             .rounded_md()
                             .text_color(color)
                             .hover(|d| d.bg(theme.hover))
-                            .child(icon(name, 15., if *name == "trash" { color } else { theme.muted }))
+                            .when(name.is_empty(), |d| d.child(div().size(px(15.)).flex_none()))
+                            .when(!name.is_empty(), |d| d.child(icon(name, 15., if *name == "trash" { color } else { theme.muted })))
                             .child(*label)
                             .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
                     })),
@@ -2102,6 +2402,33 @@ impl Workspace {
 
 fn hint(text: &'static str, theme: &Theme) -> Div {
     div().px_2().py_1().text_size(px(13.)).text_color(theme.faint).child(text)
+}
+
+/// Re-encodes a pasted image. Animations and drawings, and what cannot be read, stay as they are.
+fn convert_image(ext: &str, bytes: &[u8], to: SaveAs) -> Option<(&'static str, Vec<u8>)> {
+    let (new, format) = match to {
+        SaveAs::AsCopied => return None,
+        SaveAs::WebP => ("webp", image::ImageFormat::WebP),
+        SaveAs::Jpeg => ("jpg", image::ImageFormat::Jpeg),
+    };
+    if ext == new || ext == "gif" || ext == "svg" {
+        return None;
+    }
+    let mut picture = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    if to == SaveAs::Jpeg {
+        // JPEG has no transparency; put a white sheet behind it.
+        for pixel in picture.pixels_mut() {
+            let alpha = pixel[3] as u32;
+            for i in 0..3 {
+                pixel[i] = ((pixel[i] as u32 * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+        }
+        image::DynamicImage::from(picture).to_rgb8().write_to(&mut out, format).ok()?;
+    } else {
+        picture.write_to(&mut out, format).ok()?;
+    }
+    Some((new, out.into_inner()))
 }
 
 fn write_starter(root: &Path) -> anyhow::Result<()> {
@@ -2215,6 +2542,7 @@ impl Render for Workspace {
                     .text_size(px(13.))
                     .child(text)
             }))
+            .children(self.panel.as_ref().map(|panel| self.render_settings(panel, cx)))
             .children(self.picker.as_ref().map(|picker| self.render_picker(picker, cx)))
             .children(self.menu.as_ref().map(|menu| self.render_menu(menu, cx)))
     }
