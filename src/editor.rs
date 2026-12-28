@@ -160,6 +160,13 @@ struct Change {
     typing: bool,
 }
 
+/// What can be undone. Two views of one note share it, since places in it are places in the text.
+#[derive(Default)]
+struct History {
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+}
+
 pub(crate) struct Suggest {
     /// Where the text after `[[` starts.
     from: usize,
@@ -360,8 +367,7 @@ pub struct Editor {
     reversed: bool,
     marked: Option<Range<usize>>,
     pub(crate) goal_x: Option<Pixels>,
-    undo: Vec<Change>,
-    redo: Vec<Change>,
+    history: Rc<RefCell<History>>,
     pub(crate) suggest: Option<Suggest>,
     rows: Vec<Rc<Row>>,
     tops: Vec<Pixels>,
@@ -371,6 +377,10 @@ pub struct Editor {
     width: Pixels,
     bounds: Bounds<Pixels>,
     pub(crate) reveal: Option<usize>,
+    /// A place in the text and how far below the top of the page it is to stay.
+    anchor: Option<(usize, Pixels)>,
+    /// Whether the text changed since `rows` were made from it.
+    stale: bool,
     dragging: bool,
     /// While the mouse is pressed, the selection from before: Markdown shows and hides by
     /// that one, so nothing moves under the pointer.
@@ -419,8 +429,7 @@ impl Editor {
             reversed: false,
             marked: None,
             goal_x: None,
-            undo: vec![],
-            redo: vec![],
+            history: Default::default(),
             suggest: None,
             rows: vec![],
             tops: vec![],
@@ -429,6 +438,8 @@ impl Editor {
             width: px(0.),
             bounds: Bounds::default(),
             reveal: None,
+            anchor: None,
+            stale: true,
             dragging: false,
             frozen: None,
             pressed_link: None,
@@ -447,8 +458,7 @@ impl Editor {
     /// Replaces everything, for loading. Clears history and does not emit `Changed`.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.text = text.to_string();
-        self.undo.clear();
-        self.redo.clear();
+        self.history.take();
         self.marked = None;
         self.suggest = None;
         self.frozen = None;
@@ -458,7 +468,65 @@ impl Editor {
         cx.notify();
     }
 
+    /// Shows the note that `other` shows, at the same place and with the same undo steps.
+    pub fn join(&mut self, other: &Editor) {
+        self.text = other.text.clone();
+        self.history = other.history.clone();
+        self.selected = other.selected.clone();
+        self.reversed = other.reversed;
+        self.reading = other.reading;
+        self.reparse();
+        self.anchor = other.top_of_view();
+    }
+
+    /// Takes over an edit made in another view of the same note. What is on screen stays put.
+    pub fn mirror(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.text == text {
+            return;
+        }
+        let anchor = self.anchor.or_else(|| self.top_of_view());
+        let same = |a: &mut dyn Iterator<Item = (u8, u8)>| a.take_while(|(a, b)| a == b).count();
+        let start = same(&mut self.text.bytes().zip(text.bytes()));
+        let most = self.text.len().min(text.len()) - start;
+        let end = same(&mut self.text.bytes().rev().zip(text.bytes().rev()).take(most));
+        let (old, new) = (self.text.len() - end, text.len() - end);
+        let moved = |at: usize| match at {
+            _ if at <= start => at,
+            _ if at >= old => at - old + new,
+            _ => new,
+        };
+        let selected = moved(self.selected.start)..moved(self.selected.end);
+        self.text = text.to_string();
+        self.selected = self.boundary(selected.start)..self.boundary(selected.end);
+        self.anchor = anchor.map(|(at, y)| (self.boundary(moved(at)), y));
+        self.marked = None;
+        self.suggest = None;
+        self.frozen = None;
+        self.goal_x = None;
+        self.reparse();
+        let (from, to) = (self.snap(self.selected.start), self.snap(self.selected.end));
+        self.selected = from.min(to)..to.max(from);
+        cx.notify();
+    }
+
+    /// The place in the text that the view starts at.
+    pub fn top(&self) -> usize {
+        self.top_of_view().map_or(0, |(at, _)| at)
+    }
+
+    /// The text at the top of the view, for `anchor`. At the very top there is nothing to hold on to.
+    fn top_of_view(&self) -> Option<(usize, Pixels)> {
+        let scrolled = self.scroll.offset().y;
+        if self.stale || self.rows.is_empty() || scrolled >= px(0.) {
+            return None;
+        }
+        let top = (self.scroll.bounds().top() - self.bounds.top()).max(px(0.));
+        let at = self.offset_in_row(self.row_at(top), point(px(0.), top));
+        Some((at, scrolled + self.caret_bounds(at).top()))
+    }
+
     fn reparse(&mut self) {
+        self.stale = true;
         self.starts = markdown::line_starts(&self.text);
         self.contexts = match self.mode {
             Mode::Document => markdown::contexts(&self.text),
@@ -562,9 +630,10 @@ impl Editor {
             typing,
         };
         self.text.replace_range(range.clone(), &new);
-        self.redo.clear();
+        let mut history = self.history.borrow_mut();
+        history.redo.clear();
         // A run of typed characters undoes as one step, word by word.
-        match self.undo.last_mut() {
+        match history.undo.last_mut() {
             Some(last)
                 if typing
                     && last.typing
@@ -574,8 +643,9 @@ impl Editor {
             {
                 last.new.push_str(&new)
             }
-            _ => self.undo.push(change),
+            _ => history.undo.push(change),
         }
+        drop(history);
         self.after_edit(range.start + new.len()..range.start + new.len(), cx);
     }
 
@@ -593,13 +663,18 @@ impl Editor {
     }
 
     fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
-        let change = if back { self.undo.pop() } else { self.redo.pop() };
-        let Some(change) = change.filter(|_| !self.reading) else { return };
+        if self.reading {
+            return;
+        }
+        let history = self.history.clone();
+        let mut history = history.borrow_mut();
+        let Some(change) = (if back { history.undo.pop() } else { history.redo.pop() }) else { return };
         let (from, to) = if back { (&change.new, &change.old) } else { (&change.old, &change.new) };
         self.text.replace_range(change.at..change.at + from.len(), to);
         let end = change.at + to.len();
         let selected = if back { change.before.clone() } else { end..end };
-        if back { self.redo.push(change) } else { self.undo.push(change) }
+        if back { history.redo.push(change) } else { history.undo.push(change) }
+        drop(history);
         self.marked = None;
         self.after_edit(selected, cx);
         if self.selected.is_empty() && !self.on_table_rule(self.line_of(end.min(self.text.len()))) {
@@ -1149,6 +1224,9 @@ impl Editor {
     /// Lays out every line, reusing cached rows. Returns the total height.
     fn layout(&mut self, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
         if self.width != width {
+            if self.anchor.is_none() && self.reveal.is_none() {
+                self.anchor = self.top_of_view();
+            }
             self.cache.clear();
             self.tables.clear();
             self.width = width;
@@ -1219,6 +1297,11 @@ impl Editor {
             self.tops.push(y);
             y += row.height;
             self.rows.push(row);
+        }
+        self.stale = false;
+        if let Some((at, below)) = self.anchor {
+            let offset = self.scroll.offset();
+            self.scroll.set_offset(point(offset.x, (below - self.caret_bounds(at).top()).min(px(0.))));
         }
         y
     }
@@ -1834,6 +1917,7 @@ impl Element for Surface {
                 shift = (x + px(2.) - bounds.size.width).max(px(0.));
             } else {
                 editor.layout(bounds.size.width, window, cx);
+                editor.anchor = None;
             }
             editor.bounds = Bounds::new(bounds.origin - point(shift, px(0.)), bounds.size);
             if let Some(offset) = editor.reveal.take().filter(|_| editor.mode == Mode::Document) {

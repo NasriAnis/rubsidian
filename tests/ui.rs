@@ -771,6 +771,17 @@ fn pdfs_open_scroll_and_copy() {
     assert_eq!(ui.page().0, 300);
     ui.shot("dark-pdf-zoomed");
     ui.keys("ctrl-0");
+    // On both sides, at the same page.
+    ui.run(Cmd::Split);
+    ui.drawn();
+    assert_eq!(ui.page(), (300, 300));
+    ui.keys("home");
+    ui.drawn();
+    ui.shot("dark-pdf-split");
+    ui.keys("f6");
+    ui.drawn();
+    assert_eq!(ui.page(), (300, 300));
+    ui.keys("f6 ctrl-w");
     ui.run(note("T.md"));
     ui.shot("dark-pdf-note");
     ui.click(400., 172., MouseButton::Left);
@@ -793,6 +804,260 @@ fn pdfs_open_scroll_and_copy() {
     ui.shot("dark-pdf-broken");
     ui.run(Cmd::DeleteCurrent);
     ui.run(Cmd::CloseTab);
+}
+
+impl Ui {
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let at = |(x, y)| point(px(x), px(y));
+        let (button, near) = (MouseButton::Left, (from.0 + 8., from.1 + 2.));
+        let moved = |to| {
+            PlatformInput::MouseMove(MouseMoveEvent { position: at(to), pressed_button: Some(button), ..Default::default() })
+        };
+        for event in [
+            PlatformInput::MouseDown(MouseDownEvent { button, position: at(from), click_count: 1, ..Default::default() }),
+            moved(near),
+            moved(to),
+            moved((to.0 + 1., to.1)),
+            PlatformInput::MouseUp(MouseUpEvent { button, position: at(to), click_count: 1, ..Default::default() }),
+        ] {
+            self.cx.update_window(self.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            self.settle();
+            if self.cx.update(|cx| cx.has_active_drag()) {
+                self.shot(&format!("dark-split-drag-{}", from.0));
+            }
+        }
+    }
+
+    fn open_now(&mut self) -> String {
+        let path = self.cx.update(|cx| self.workspace.read(cx).open_file());
+        path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+}
+
+// The window is 1280 wide: notes go from 314 to 1010 and the sides meet in the middle, at 662.
+const LEFT: f32 = 400.;
+const RIGHT: f32 = 760.;
+
+#[test]
+fn one_note_on_both_sides() {
+    let mut ui = Ui::new(false, true);
+    fs::write(ui.dir.path().join("S.md"), "one\ntwo\nthree").unwrap();
+    ui.wait(2100);
+    ui.run(note("S.md"));
+    ui.keys("ctrl-\\ ctrl-end");
+    // Typing on the right shows on the left, also before it is saved.
+    ui.type_text(" right");
+    ui.keys("f6 ctrl-home");
+    ui.type_text("left ");
+    ui.shot("dark-split-same");
+    ui.wait(600);
+    assert_eq!(ui.read("S.md"), "left one\ntwo\nthree right");
+    // The caret on the right stayed after what was typed there.
+    ui.keys("f6");
+    ui.type_text("!");
+    ui.wait(600);
+    assert_eq!(ui.read("S.md"), "left one\ntwo\nthree right!");
+    // Undo takes back the last edit, whichever side made it.
+    ui.keys("f6 ctrl-z ctrl-z ctrl-z");
+    ui.wait(600);
+    assert_eq!(ui.read("S.md"), "one\ntwo\nthree right");
+    ui.keys("f6 ctrl-z");
+    ui.wait(600);
+    assert_eq!(ui.read("S.md"), "one\ntwo\nthree");
+    ui.keys("f6 ctrl-shift-z");
+    ui.wait(600);
+    assert_eq!(ui.read("S.md"), "one\ntwo\nthree right");
+    assert!(!ui.dir.path().join("S (conflict).md").exists());
+
+    // Another program's change arrives on both sides, and renaming keeps both.
+    fs::write(ui.dir.path().join("S.md"), "changed").unwrap();
+    ui.wait(2100);
+    ui.keys("ctrl-end");
+    ui.type_text(" a");
+    ui.keys("f6 ctrl-end");
+    ui.type_text("b");
+    ui.wait(600);
+    assert_eq!(ui.read("S.md"), "changed ab");
+    ui.run(Cmd::Rename("S.md".into()));
+    ui.keys("ctrl-a");
+    ui.type_text("Moved");
+    ui.keys("enter f6 ctrl-end");
+    ui.type_text("c");
+    ui.wait(600);
+    assert_eq!(ui.read("Moved.md"), "changed abc");
+    assert!(!ui.dir.path().join("S.md").exists());
+    ui.run(Cmd::DeleteCurrent);
+    assert_eq!(ui.open_now(), "");
+}
+
+#[test]
+fn edits_on_both_sides_never_mix_up() {
+    (1..=4).for_each(edit_on_both_sides);
+}
+
+fn edit_on_both_sides(mut seed: u64) {
+    let mut ui = Ui::new(false, true);
+    let start = "# T\n\n| a | b |\n|---|---|\n| é1 | 2 |\n\n- [ ] x ünd [[Welcome]]\nend";
+    fs::write(ui.dir.path().join("R.md"), start).unwrap();
+    ui.wait(2100);
+    ui.run(note("R.md"));
+    ui.run(Cmd::Split);
+    let keys = [
+        "f6", "enter", "backspace", "delete", "ctrl-z", "ctrl-shift-z", "up", "down", "left", "right", "ctrl-home",
+        "ctrl-end", "shift-left", "shift-up", "tab", "end",
+    ];
+    let mut random = |most: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % most
+    };
+    for step in 0..250 {
+        match random(keys.len() + 6) {
+            i if i < keys.len() => ui.keys(keys[i]),
+            i => ui.type_text(["a", "é", " ", "|", "*b", "x y"][i - keys.len()]),
+        }
+        let texts = ui.cx.update(|cx| ui.workspace.read(cx).texts(cx));
+        assert!(texts.len() == 2 && texts[0] == texts[1], "step {step}: {texts:?}");
+    }
+    // All of it can be taken back.
+    for _ in 0..250 {
+        ui.keys("ctrl-z");
+    }
+    ui.wait(600);
+    assert_eq!(ui.read("R.md"), start);
+}
+
+#[test]
+fn sides_are_independent() {
+    let mut ui = Ui::new(false, true);
+    let dir = ui.dir.path().to_path_buf();
+    let long: String = (1..=200).map(|n| format!("**line** {n}\n\n")).collect();
+    fs::write(dir.join("Long.md"), &long).unwrap();
+    fs::write(dir.join("A.md"), "aaa [[B]]").unwrap();
+    fs::write(dir.join("B.md"), "bbb").unwrap();
+    ui.wait(2100);
+    ui.run(note("Long.md"));
+    ui.shot("dark-split-none");
+    ui.run(Cmd::OpenBeside("A.md".into()));
+    assert_eq!(ui.open_now(), "A.md");
+    ui.shot("dark-split");
+    // What is opened next goes where one works; a click changes that.
+    ui.run(note("B.md"));
+    ui.keys("alt-left");
+    assert_eq!(ui.open_now(), "A.md");
+    ui.click(LEFT, 300., MouseButton::Left);
+    assert_eq!(ui.open_now(), "Long.md");
+    ui.type_text("X");
+    ui.wait(600);
+    assert!(ui.read("Long.md").contains('X') && ui.read("A.md") == "aaa [[B]]");
+    // Also a click beside the text, and typing goes there then.
+    ui.click(RIGHT, 60., MouseButton::Left);
+    assert_eq!(ui.open_now(), "A.md");
+    ui.keys("ctrl-end");
+    ui.type_text("Y");
+    ui.wait(600);
+    assert_eq!(ui.read("A.md"), "aaa [[B]]Y");
+    // Tabs stay on their side.
+    ui.run(Cmd::OpenInNewTab("B.md".into()));
+    ui.keys("ctrl-tab");
+    assert_eq!(ui.open_now(), "A.md");
+    ui.keys("ctrl-tab");
+    assert_eq!(ui.open_now(), "B.md");
+    ui.shot("dark-split-tabs");
+    ui.keys("ctrl-w");
+    assert_eq!(ui.open_now(), "A.md");
+
+    // The last tab of a side closes the split.
+    ui.keys("f6");
+    assert_eq!(ui.open_now(), "Long.md");
+    ui.keys("ctrl-w");
+    assert_eq!(ui.open_now(), "A.md");
+    ui.shot("dark-split-closed");
+    ui.keys("f6");
+    assert_eq!(ui.open_now(), "A.md");
+
+    // A tab dragged to the right makes a split, and back takes it away.
+    ui.run(Cmd::OpenInNewTab("B.md".into()));
+    ui.drag((LEFT + 160., 24.), (900., 500.));
+    assert_eq!(ui.open_now(), "B.md");
+    ui.keys("f6");
+    assert_eq!(ui.open_now(), "A.md");
+    ui.drag((RIGHT, 24.), (LEFT, 500.));
+    assert_eq!(ui.open_now(), "B.md");
+    ui.keys("f6");
+    assert_eq!(ui.open_now(), "B.md");
+    // Dragging the line between the sides.
+    ui.run(Cmd::Split);
+    ui.drag((662., 400.), (800., 400.));
+    ui.shot("dark-split-uneven");
+    ui.click(730., 300., MouseButton::Left);
+    ui.type_text("Z");
+    ui.shot("dark-split-blank");
+}
+
+/// Clicking into the other side must not bring up Markdown there and move the text.
+#[test]
+fn entering_a_side_moves_nothing() {
+    let mut ui = Ui::new(false, true);
+    fs::write(ui.dir.path().join("M.md"), "**bold** and `code`\n\nplain\n\nmore").unwrap();
+    ui.wait(2100);
+    ui.run(note("M.md"));
+    ui.run(Cmd::Split);
+    let first_line = |ui: &mut Ui| {
+        let shot = ui.cx.capture_screenshot(ui.window).unwrap();
+        image::imageops::crop_imm(&shot, 2 * 330, 2 * 160, 2 * 200, 2 * 28).to_image()
+    };
+    let before = first_line(&mut ui);
+    let (button, position) = (MouseButton::Left, point(px(LEFT), px(230.)));
+    let down = PlatformInput::MouseDown(MouseDownEvent { button, position, click_count: 1, ..Default::default() });
+    ui.cx.update_window(ui.window, |_, window, cx| window.dispatch_event(down, cx)).unwrap();
+    ui.settle();
+    assert!(before == first_line(&mut ui), "the text changed while the button was down");
+    ui.click(LEFT, 230., button);
+    ui.type_text("Q");
+    ui.shot("dark-split-entered");
+    ui.keys("ctrl-home");
+    assert!(before != first_line(&mut ui), "this looks at the wrong place");
+}
+
+/// Making room for the other side, or typing there, must not lose the place one is reading.
+#[test]
+fn sides_keep_their_place() {
+    let mut ui = Ui::new(false, true);
+    let long: String = (1..=150).map(|n| format!("Paragraph {n} {}\n\n", "with some more words ".repeat(12))).collect();
+    fs::write(ui.dir.path().join("Long.md"), &long).unwrap();
+    ui.wait(2100);
+    ui.run(note("Long.md"));
+    let place = long.find("Paragraph 75 ").unwrap();
+    ui.cx.update(|cx| ui.workspace.update(cx, |w, cx| w.jump(place, cx)));
+    ui.settle();
+    ui.shot("dark-place-0");
+    let tops = |ui: &mut Ui| ui.cx.update(|cx| ui.workspace.read(cx).tops(cx));
+    let before = tops(&mut ui)[0];
+    ui.run(Cmd::Split);
+    ui.shot("dark-place-1");
+    let after = tops(&mut ui);
+    assert!(after.iter().all(|top| top.abs_diff(before) < 100), "{before} {after:?}");
+    // Typing at the start of the right one moves nothing on the left.
+    ui.keys("ctrl-home enter enter enter");
+    let typed = tops(&mut ui);
+    assert_eq!(typed[0], after[0] + 3);
+    ui.shot("dark-place-2");
+}
+
+#[test]
+fn splits_come_back_after_a_restart() {
+    let settings = Settings {
+        tabs: vec!["Gone.md".into(), "Welcome.md".into()],
+        right_tabs: vec!["Welcome.md".into()],
+        active: 2,
+        beside: 1,
+        ..Default::default()
+    };
+    let mut ui = Ui::sized(settings, true, 900.);
+    assert_eq!(ui.open_now(), "Welcome.md");
+    let texts = ui.cx.update(|cx| ui.workspace.read(cx).texts(cx));
+    assert_eq!(texts.len(), 2);
+    ui.shot("dark-split-small");
 }
 
 fn option(title: &str) -> usize {

@@ -344,7 +344,7 @@ impl Editor {
             }
         }
         let new = match &from {
-            Some(cell) => for_cell(new, &self.text[cell.text.start..range.start]),
+            Some(cell) => for_cell(new, &self.text[cell.text.start.min(range.start)..range.start]),
             None => new.replace("\r\n", "\n"),
         };
         let mut kept = String::new();

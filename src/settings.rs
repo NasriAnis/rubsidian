@@ -48,7 +48,13 @@ pub struct Settings {
     // What was open.
     pub vault: Option<PathBuf>,
     pub tabs: Vec<PathBuf>,
+    /// Tabs on the right side of a split.
+    pub right_tabs: Vec<PathBuf>,
+    /// The tab in use and the one in front on the other side, counting `tabs` and then `right_tabs`.
     pub active: usize,
+    pub beside: usize,
+    /// How much of the width the left side of a split takes.
+    pub split: f32,
     pub left: f32,
     pub right: f32,
 
@@ -75,7 +81,10 @@ impl Default for Settings {
         Settings {
             vault: None,
             tabs: vec![],
+            right_tabs: vec![],
             active: 0,
+            beside: 0,
+            split: 0.5,
             left: 270.,
             right: 270.,
             light: false,

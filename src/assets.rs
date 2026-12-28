@@ -14,7 +14,7 @@ macro_rules! icons {
 icons!(
     "arrow-left", "arrow-right", "between-horizontal-start", "between-vertical-start", "book-open", "calendar-days", "check", "chevron-down",
     "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "clipboard",
-    "code", "copy",
+    "code", "columns-2", "copy",
     "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
     "folder-open", "folder-plus", "image", "info", "lightbulb", "link", "list", "minus", "moon",
     "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "scissors", "search", "settings", "square",

@@ -30,6 +30,12 @@ pub enum Cmd {
     Forward,
     OpenNote(PathBuf),
     OpenInNewTab(PathBuf),
+    /// Opens a file on the other side, splitting the window if it is not.
+    OpenBeside(PathBuf),
+    /// The same for what is open now.
+    Split,
+    /// Moves to the other side of a split.
+    OtherSide,
     /// Hands a file to the system's own program for it.
     OpenOutside(PathBuf),
     OpenVault,
@@ -73,6 +79,8 @@ const KEYS: &[(&str, Cmd)] = &[
     ("ctrl-shift-tab", Cmd::PreviousTab),
     ("alt-left", Cmd::Back),
     ("alt-right", Cmd::Forward),
+    ("secondary-\\", Cmd::Split),
+    ("f6", Cmd::OtherSide),
     ("secondary-o", Cmd::QuickOpen),
     ("secondary-p", Cmd::Palette),
     ("secondary-shift-f", Cmd::SearchVault),
@@ -98,6 +106,8 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Go forward", Cmd::Forward),
     ("Open a new tab", Cmd::NewTab),
     ("Close this tab", Cmd::CloseTab),
+    ("Open this to the side", Cmd::Split),
+    ("Go to the other side", Cmd::OtherSide),
     ("Rename this note", Cmd::RenameCurrent),
     ("Delete this note", Cmd::DeleteCurrent),
     ("Collapse all folders", Cmd::CollapseAll),
@@ -122,6 +132,8 @@ fn shortcut(cmd: &Cmd) -> Option<String> {
 
 struct Tab {
     id: usize,
+    /// Whether it is on the right of a split. Without a split, all tabs are on the left.
+    right: bool,
     path: Option<PathBuf>,
     /// `path` as its editor sees it.
     place: Rc<RefCell<PathBuf>>,
@@ -200,6 +212,17 @@ struct DraggedPath(PathBuf);
 enum DraggedEdge {
     Left,
     Right,
+    /// Between the two sides of a split.
+    Middle,
+}
+
+/// How narrow a side of a split may get before the sidebars give way.
+const NARROWEST: f32 = 280.;
+
+#[derive(Clone)]
+struct DraggedTab {
+    id: usize,
+    right: bool,
 }
 
 pub struct Workspace {
@@ -211,7 +234,10 @@ pub struct Workspace {
     /// Whether pasted images become `![[wikilinks]]`.
     image_wikilinks: bool,
     tabs: Vec<Tab>,
+    /// The tab in use. Its side is the one that commands act on.
     active: usize,
+    /// The id of the tab in front on the other side of a split.
+    beside: Option<usize>,
     next_id: usize,
     left: Option<LeftPane>,
     right: Option<RightPane>,
@@ -222,6 +248,8 @@ pub struct Workspace {
     tree_scroll: UniformListScrollHandle,
     /// Sidebar widths on screen: the chosen ones, or less in a small window.
     shown: (f32, f32),
+    /// Where the space for notes starts and how wide it is.
+    middle: (f32, f32),
     side_scroll: [ScrollHandle; 2],
     grabs: [Grab; 3],
     search: Entity<Editor>,
@@ -306,6 +334,7 @@ impl Workspace {
             image_wikilinks: true,
             tabs: vec![],
             active: 0,
+            beside: None,
             next_id: 0,
             left: Some(LeftPane::Files),
             right: Some(RightPane::Backlinks),
@@ -315,6 +344,7 @@ impl Workspace {
             tree: vec![],
             tree_scroll: UniformListScrollHandle::new(),
             shown: (settings.left, settings.right),
+            middle: (0., 1.),
             side_scroll: Default::default(),
             grabs: Default::default(),
             search,
@@ -335,12 +365,23 @@ impl Workspace {
         };
         if let Some(root) = settings.vault.filter(|root| root.is_dir()) {
             this.open_vault(root, window, cx);
-            for path in settings.tabs.iter().filter(|_| settings.reopen) {
-                if this.vault().can_open(path) {
-                    this.open(path, true, window, cx);
+            let left = settings.tabs.iter().map(|path| (path, false));
+            let tabs = left.chain(settings.right_tabs.iter().map(|path| (path, true)));
+            for (i, (path, right)) in tabs.enumerate().filter(|_| settings.reopen) {
+                if !this.vault().can_open(path) {
+                    continue;
                 }
+                let Some(mut tab) = this.make_tab(Some(path.clone()), window, cx) else { continue };
+                tab.right = right;
+                tab.body.update(cx, |body, _| body.reading = this.settings.open_in == OpenIn::Reading);
+                if i == settings.active {
+                    this.active = this.tabs.len();
+                } else if i == settings.beside {
+                    this.beside = Some(tab.id);
+                }
+                this.tabs.push(tab);
             }
-            this.activate(settings.active.min(this.tabs.len().saturating_sub(1)), window, cx);
+            this.active_changed(window, cx);
         }
         window.focus(&this.focus, cx);
         this
@@ -356,9 +397,15 @@ impl Workspace {
 
     fn remember(&mut self) {
         self.settings.vault = self.has_vault().then(|| self.vault().root.clone());
-        self.settings.tabs = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
-        let before = self.tabs.iter().take(self.active).filter(|t| t.path.is_some()).count();
-        self.settings.active = before;
+        let on = |right| self.tabs.iter().filter(move |t| t.right == right && t.path.is_some());
+        let paths = |right| on(right).filter_map(|t| t.path.clone()).collect();
+        let place = |index: Option<usize>| {
+            let id = self.tabs.get(index?)?.id;
+            on(false).chain(on(true)).position(|t| t.id == id)
+        };
+        let (active, beside) = (place(Some(self.active)), place(self.front(!self.side())));
+        (self.settings.tabs, self.settings.right_tabs) = (paths(false), paths(true));
+        (self.settings.active, self.settings.beside) = (active.unwrap_or(0), beside.unwrap_or(0));
         self.settings.save();
     }
 
@@ -473,8 +520,136 @@ impl Workspace {
         self.current_path()
     }
 
+    /// The texts of all tabs, for tests.
+    pub fn texts(&self, cx: &App) -> Vec<String> {
+        self.tabs.iter().map(|t| t.body.read(cx).text().to_string()).collect()
+    }
+
+    /// Where in its text each tab is scrolled to, for tests.
+    pub fn tops(&self, cx: &App) -> Vec<usize> {
+        self.tabs.iter().map(|t| t.body.read(cx).top()).collect()
+    }
+
+    /// Goes to a place in the open note.
+    pub fn jump(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.body.update(cx, |body, cx| body.jump(offset, cx));
+        }
+    }
+
     fn current_path(&self) -> Option<PathBuf> {
         self.tabs.get(self.active)?.path.clone()
+    }
+
+    /// Whether commands act on the right side.
+    fn side(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.right)
+    }
+
+    fn is_split(&self) -> bool {
+        self.tabs.iter().any(|t| t.right)
+    }
+
+    /// The tab that shows on a side.
+    fn front(&self, right: bool) -> Option<usize> {
+        if self.tabs.get(self.active).is_some_and(|t| t.right == right) {
+            return Some(self.active);
+        }
+        let beside = self.tabs.iter().position(|t| t.right == right && Some(t.id) == self.beside);
+        beside.or_else(|| self.tabs.iter().position(|t| t.right == right))
+    }
+
+    /// The tab to show when the one that was at `index` is gone.
+    fn neighbor(&self, index: usize, right: bool) -> Option<usize> {
+        let on_side = |i: &usize| self.tabs[*i].right == right;
+        let after = (index..self.tabs.len()).find(on_side);
+        after.or_else(|| (0..index.min(self.tabs.len())).rev().find(on_side))
+    }
+
+    /// The tab that shows `path` on a side.
+    fn tab_with(&self, path: &Path, right: bool) -> Option<usize> {
+        self.tabs.iter().position(|t| t.right == right && t.path.as_deref() == Some(path))
+    }
+
+    /// Opens a file on the other side.
+    fn open_beside(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let right = !self.side();
+        if let Some(index) = path.as_ref().and_then(|path| self.tab_with(path, right)) {
+            return self.activate(index, window, cx);
+        }
+        if self.tabs.is_empty() {
+            return path.into_iter().for_each(|path| self.open(&path, true, window, cx));
+        }
+        let Some(mut tab) = self.make_tab(path.clone(), window, cx) else { return };
+        tab.right = right;
+        let from = &self.tabs[self.active];
+        if from.path == path {
+            // Go on from the same place.
+            let source = from.body.clone();
+            tab.body.update(cx, |body, cx| body.join(source.read(cx)));
+            if let (Some(from), Some(to)) = (&from.pdf, &tab.pdf) {
+                let page = from.read(cx).current_page();
+                to.update(cx, |pdf, cx| pdf.go_to(page, cx));
+            }
+        } else {
+            let reading = self.opens_reading(cx);
+            tab.body.update(cx, |body, _| body.reading = reading);
+        }
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Puts a tab on a side, splitting the window if it is not.
+    fn move_tab(&mut self, id: usize, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return };
+        if self.tabs[index].right == right {
+            return;
+        }
+        let path = self.tabs[index].path.clone();
+        if let Some(there) = path.as_ref().and_then(|path| self.tab_with(path, right)) {
+            let there = self.tabs[there].id;
+            self.close(index, window, cx);
+            if let Some(there) = self.tabs.iter().position(|t| t.id == there) {
+                self.activate(there, window, cx);
+            }
+            return;
+        }
+        if !self.is_split() && self.tabs.len() == 1 {
+            // The only tab stays, or nothing would be left beside it.
+            return self.open_beside(path, window, cx);
+        }
+        self.save(self.active, cx);
+        self.tabs[index].right = right;
+        self.beside = self.neighbor(index, !right).map(|i| self.tabs[i].id);
+        self.active = index;
+        self.active_changed(window, cx);
+    }
+
+    /// A click on a side makes it the one in use. The focus is left to what was clicked, so that
+    /// no Markdown shows up and moves the text under the pointer.
+    fn enter_side(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.front(right).filter(|_| self.side() != right) else { return };
+        let left = &self.tabs[self.active];
+        let mut handles = vec![left.body.read(cx).focus.clone(), left.title.read(cx).focus.clone(), self.focus.clone()];
+        handles.extend(left.pdf.as_ref().map(|pdf| pdf.read(cx).focus.clone()));
+        self.save(self.active, cx);
+        self.beside = Some(self.tabs[self.active].id);
+        self.active = index;
+        self.show_active(window, cx);
+        cx.defer_in(window, move |this, window, cx| {
+            if handles.iter().any(|handle| handle.is_focused(window)) {
+                this.focus_active(window, cx);
+            }
+        });
+    }
+
+    /// Whether a file opened now starts in the reading view.
+    fn opens_reading(&self, cx: &App) -> bool {
+        match self.settings.open_in {
+            OpenIn::Same => self.tabs.get(self.active).is_some_and(|t| t.body.read(cx).reading),
+            OpenIn::Editing => false,
+            OpenIn::Reading => true,
+        }
     }
 
     fn make_tab(
@@ -483,9 +658,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
+        // The other side may show the same note, with text that is not saved yet.
+        let twin = path.as_ref().and_then(|path| self.tabs.iter().find(|t| t.path.as_ref() == Some(path)));
+        let twin = twin.map(|t| (t.body.clone(), t.saved.clone(), t.crlf, t.dirty));
         let mut raw = String::new();
         // The tab of a picture or PDF has an empty text that is never shown or saved.
-        if let Some(path) = path.as_ref().filter(|path| !is_shown(path)) {
+        if let Some(path) = path.as_ref().filter(|path| twin.is_none() && !is_shown(path)) {
             match std::fs::read(self.vault().root.join(path)).map(String::from_utf8) {
                 Ok(Ok(text)) => raw = text,
                 Ok(Err(_)) => {
@@ -536,6 +714,13 @@ impl Workspace {
             body.zoom = zoom;
             body
         });
+        let (saved, crlf, dirty) = match twin {
+            Some((twin, saved, crlf, dirty)) => {
+                body.update(cx, |body, cx| body.join(twin.read(cx)));
+                (saved, crlf, dirty)
+            }
+            None => (text, crlf, false),
+        };
         let pdf = path.as_ref().filter(|path| is_pdf(path)).map(|path| {
             let file = self.vault().root.join(path);
             cx.new(|cx| PdfView::new(file, cx))
@@ -572,6 +757,7 @@ impl Workspace {
         subscriptions.extend(pdf.as_ref().map(|pdf| cx.observe(pdf, |_, _, cx| cx.notify())));
         Some(Tab {
             id,
+            right: self.side(),
             path,
             place,
             back: vec![],
@@ -579,23 +765,19 @@ impl Workspace {
             title,
             body,
             pdf,
-            saved: text,
+            saved,
             crlf,
-            dirty: false,
+            dirty,
             _subscriptions: subscriptions,
         })
     }
 
     fn open(&mut self, path: &Path, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path)) {
+        if let Some(index) = self.tab_with(path, self.side()) {
             return self.activate(index, window, cx);
         }
         let Some(mut tab) = self.make_tab(Some(path.to_path_buf()), window, cx) else { return };
-        let reading = match self.settings.open_in {
-            OpenIn::Same => self.tabs.get(self.active).is_some_and(|t| t.body.read(cx).reading),
-            OpenIn::Editing => false,
-            OpenIn::Reading => true,
-        };
+        let reading = self.opens_reading(cx);
         tab.body.update(cx, |body, _| body.reading = reading);
         if new_tab || self.tabs.is_empty() {
             let at = (self.active + 1).min(self.tabs.len());
@@ -626,7 +808,7 @@ impl Workspace {
         let vault = self.vault.borrow().clone();
         let Some(path) = std::iter::from_fn(|| from.pop()).find(|p| vault.can_open(p)) else { return };
         to.extend(tab.path.clone());
-        if self.tabs.iter().any(|t| t.path.as_ref() == Some(&path)) {
+        if self.tab_with(&path, self.side()).is_some() {
             return self.open(&path, false, window, cx);
         }
         self.open(&path, false, window, cx);
@@ -640,16 +822,33 @@ impl Workspace {
         if self.active < self.tabs.len() {
             self.save(self.active, cx);
         }
-        self.active = index;
-        for (_, tab) in self.tabs.iter().enumerate().filter(|(i, _)| *i != index) {
-            if let Some(pdf) = &tab.pdf {
-                pdf.update(cx, |pdf, cx| pdf.rest(cx));
-            }
+        if let (Some(old), Some(new)) = (self.tabs.get(self.active), self.tabs.get(index))
+            && old.right != new.right
+        {
+            self.beside = Some(old.id);
         }
+        self.active = index;
         self.active_changed(window, cx);
     }
 
     fn active_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_active(window, cx);
+        self.focus_active(window, cx);
+    }
+
+    /// Brings everything around the notes in line with the tab in use.
+    fn show_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().all(|t| t.right) {
+            // The left side is empty: the right one gets the whole window.
+            self.tabs.iter_mut().for_each(|t| t.right = false);
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        let fronts = [self.front(false), self.front(true)];
+        for (_, tab) in self.tabs.iter().enumerate().filter(|(i, _)| !fronts.contains(&Some(*i))) {
+            if let Some(pdf) = &tab.pdf {
+                pdf.update(cx, |pdf, cx| pdf.rest(cx));
+            }
+        }
         self.menu = None;
         if let Some(path) = self.current_path() {
             let mut opened = false;
@@ -666,7 +865,6 @@ impl Workspace {
         let name = self.current_path().map(|p| format!("{} – ", label(&p))).unwrap_or_default();
         window.set_window_title(&format!("{name}Rubsidian"));
         self.refresh_note(cx);
-        self.focus_active(window, cx);
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -684,9 +882,15 @@ impl Workspace {
         if index >= self.tabs.len() || !self.save(index, cx) {
             return;
         }
-        self.tabs.remove(index);
-        if index < self.active || self.active == self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
+        let gone = self.tabs.remove(index);
+        let next = self.neighbor(index, gone.right);
+        if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
+            self.active = next.or(self.front(!gone.right)).unwrap_or(0);
+        }
+        if self.beside == Some(gone.id) {
+            self.beside = next.map(|i| self.tabs[i].id);
         }
         self.active_changed(window, cx);
     }
@@ -841,6 +1045,15 @@ impl Workspace {
     fn edited(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.dirty = true;
+            if let Some(path) = tab.path.clone() {
+                let body = tab.body.clone();
+                // The same note on the other side changes along.
+                for twin in self.tabs.iter_mut().filter(|t| t.id != id && t.path.as_ref() == Some(&path)) {
+                    twin.dirty = true;
+                    let text = body.read(cx).text().to_string();
+                    twin.body.update(cx, |twin, cx| twin.mirror(&text, cx));
+                }
+            }
         }
         self.refresh_text(cx);
         self.save_task = Some(cx.spawn(async move |this, cx| {
@@ -881,8 +1094,10 @@ impl Workspace {
             self.say(format!("Not saved: {error:#}"), cx);
             return false;
         }
-        tab.saved = text;
-        tab.dirty = false;
+        for tab in self.tabs.iter_mut().filter(|t| t.path.as_ref() == Some(&path)) {
+            tab.saved = text.clone();
+            tab.dirty = false;
+        }
         self.generation += 1;
         let modified = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
         drop(vault);
@@ -926,10 +1141,10 @@ impl Workspace {
     }
 
     fn drop_empty_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.tabs.get(self.active).map(|t| t.id);
+        let (active, right) = (self.tabs.get(self.active).map(|t| t.id), self.side());
         self.tabs.retain(|t| t.path.is_some());
         let found = self.tabs.iter().position(|t| Some(t.id) == active);
-        self.active = found.unwrap_or(self.active.min(self.tabs.len().saturating_sub(1)));
+        self.active = found.or(self.neighbor(self.active, right)).unwrap_or(0);
         self.active_changed(window, cx);
     }
 
@@ -1108,16 +1323,23 @@ impl Workspace {
                 }
             }
             Cmd::CloseTab => self.close(self.active, window, cx),
-            Cmd::NextTab if !self.tabs.is_empty() => {
-                self.activate((self.active + 1) % self.tabs.len(), window, cx)
-            }
-            Cmd::PreviousTab if !self.tabs.is_empty() => {
-                self.activate((self.active + self.tabs.len() - 1) % self.tabs.len(), window, cx)
+            Cmd::NextTab | Cmd::PreviousTab if !self.tabs.is_empty() => {
+                let side: Vec<_> = (0..self.tabs.len()).filter(|i| self.tabs[*i].right == self.side()).collect();
+                let at = side.iter().position(|i| *i == self.active).unwrap_or(0);
+                let by = if cmd == Cmd::NextTab { 1 } else { side.len() - 1 };
+                self.activate(side[(at + by) % side.len()], window, cx)
             }
             Cmd::Back => self.step(true, window, cx),
             Cmd::Forward => self.step(false, window, cx),
             Cmd::OpenNote(path) => self.open(&path, false, window, cx),
             Cmd::OpenInNewTab(path) => self.open(&path, true, window, cx),
+            Cmd::OpenBeside(path) => self.open_beside(Some(path), window, cx),
+            Cmd::Split if self.has_vault() => self.open_beside(self.current_path(), window, cx),
+            Cmd::OtherSide => {
+                if let Some(index) = self.front(!self.side()) {
+                    self.activate(index, window, cx);
+                }
+            }
             Cmd::OpenOutside(path) => cx.open_with_system(&self.vault().root.join(path)),
             Cmd::OpenVault => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -1409,6 +1631,7 @@ impl Workspace {
         let path = path.to_path_buf();
         let mut items = vec![
             ("plus", "Open in new tab", Cmd::OpenInNewTab(path.clone())),
+            ("columns-2", "Open to the side", Cmd::OpenBeside(path.clone())),
             ("link", "Copy link", Cmd::CopyLink(path.clone())),
             ("pencil", "Rename", Cmd::Rename(path.clone())),
             ("trash", "Delete", Cmd::Delete(path.clone())),
@@ -1605,7 +1828,11 @@ impl Workspace {
     fn edge(&self, side: DraggedEdge, cx: &Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         div()
-            .id(if side == DraggedEdge::Left { "left-edge" } else { "right-edge" })
+            .id(match side {
+                DraggedEdge::Left => "left-edge",
+                DraggedEdge::Right => "right-edge",
+                DraggedEdge::Middle => "middle-edge",
+            })
             .absolute()
             .top_0()
             .h_full()
@@ -1928,8 +2155,55 @@ impl Workspace {
             })))
     }
 
-    fn render_tabs(&self, client: bool, cx: &Context<Self>) -> impl IntoElement {
+    /// One side of the notes: its tabs and what is open in front.
+    fn render_side(&self, right: bool, client: bool, cx: &Context<Self>) -> Stateful<Div> {
         let theme = Theme::get(cx);
+        let split = self.is_split();
+        let content = match self.front(right).map(|index| &self.tabs[index]) {
+            Some(tab) if tab.path.is_some() => {
+                let path = tab.path.as_deref().unwrap();
+                match &tab.pdf {
+                    Some(pdf) => self.render_pdf(tab, path, pdf, cx),
+                    None if is_picture(path) => self.render_picture(tab, path, cx),
+                    None => self.render_note(tab, path, cx),
+                }
+                .into_any_element()
+            }
+            _ => self.render_blank(cx).into_any_element(),
+        };
+        // While a tab is dragged: where it can go.
+        let zone = |to: bool| {
+            let accent = theme.accent_soft;
+            div()
+                .id("zone")
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .map(|d| if split { d.top_0().left_0() } else { d.top(px(40.)).w(relative(0.5)) })
+                .drag_over::<DraggedTab>(move |d, dragged, _, _| if dragged.right != to { d.bg(accent) } else { d })
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                    this.move_tab(dragged.id, to, window, cx)
+                }))
+        };
+        div()
+            .id(if right { "right-side" } else { "left-side" })
+            .relative()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.enter_side(right, window, cx)))
+            .child(self.render_tabs(right, client, cx))
+            .child(content)
+            .when(cx.has_active_drag(), |d| d.child(zone(right || !split)))
+    }
+
+    fn render_tabs(&self, right: bool, client: bool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let front = self.front(right);
+        let (split, used) = (self.is_split(), right == self.side());
+        // The one at the edge of the window has what belongs there.
+        let last = right || !split;
         div()
             .h(px(40.))
             .flex_none()
@@ -1939,8 +2213,8 @@ impl Workspace {
             .bg(theme.chrome)
             .border_b_1()
             .border_color(theme.border)
-            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                let on = i == self.active;
+            .children(self.tabs.iter().enumerate().filter(|(_, tab)| tab.right == right).map(|(i, tab)| {
+                let on = Some(i) == front;
                 let name = tab.path.as_deref().map(label).unwrap_or("New tab".into());
                 div()
                     .id(("tab", tab.id))
@@ -1960,13 +2234,19 @@ impl Workspace {
                     .border_b_0()
                     .text_size(px(13.))
                     .map(|d| match on {
-                        true => d.bg(theme.bg).border_color(theme.border).text_color(theme.text),
+                        true => d
+                            .bg(theme.bg)
+                            .border_color(theme.border)
+                            .text_color(if used { theme.text } else { theme.muted }),
                         false => d
                             .border_color(transparent_black())
                             .text_color(theme.muted)
                             .hover(|d| d.bg(theme.hover)),
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .on_drag(DraggedTab { id: tab.id, right }, move |_, _, _, cx| {
+                        cx.new(|_| Label(name.clone().into()))
+                    })
                     .child(
                         div()
                             .id("close")
@@ -1997,7 +2277,10 @@ impl Workspace {
             )
             .child(
                 Self::drag_area(div()).flex_1().min_w(px(40.)).h_full().flex().items_center().justify_end().pr_2().when(
-                    self.right.is_none(),
+                    !split && self.has_vault(),
+                    |d| d.child(self.button("columns-2", "Split", false, Cmd::Split, cx)),
+                ).when(
+                    last && self.right.is_none(),
                     |d| {
                         d.child(self.button("panel-right", "Right sidebar", false, Cmd::ToggleRight, cx))
                             .when(client, |d| d.child(self.window_buttons(cx)))
@@ -2040,6 +2323,11 @@ impl Workspace {
             )
     }
 
+    /// Whether the counts and links we know are about this tab.
+    fn is_used(&self, tab: &Tab) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.id == tab.id)
+    }
+
     /// The strip in the corner that sums up what is open.
     fn render_status(facts: Vec<String>, theme: &Theme) -> Div {
         div()
@@ -2058,13 +2346,17 @@ impl Workspace {
             .bg(theme.panel)
             .text_size(px(12.))
             .text_color(theme.muted)
+            .when(facts.is_empty(), |d| d.invisible())
             .children(facts)
     }
 
     fn render_pdf(&self, tab: &Tab, path: &Path, view: &Entity<PdfView>, cx: &Context<Self>) -> Div {
         let pdf = view.read(cx);
         let links = self.backlinks.len();
-        let mut facts = vec![format!("{links} backlink{}", if links == 1 { "" } else { "s" })];
+        let mut facts = vec![];
+        if self.is_used(tab) {
+            facts.push(format!("{links} backlink{}", if links == 1 { "" } else { "s" }));
+        }
         if let Some(scale) = pdf.scale() {
             facts.push(format!("{:.0}%", scale * 100.));
             facts.push(format!("Page {} of {}", pdf.current_page() + 1, pdf.page_count()));
@@ -2088,8 +2380,11 @@ impl Workspace {
         let theme = Theme::get(cx);
         let faint = theme.faint;
         let links = self.backlinks.len();
-        let mut facts = vec![format!("{links} backlink{}", if links == 1 { "" } else { "s" })];
-        if let Some((width, height, bytes)) = self.picture {
+        let mut facts = vec![];
+        if self.is_used(tab) {
+            facts.push(format!("{links} backlink{}", if links == 1 { "" } else { "s" }));
+        }
+        if let Some((width, height, bytes)) = self.picture.filter(|_| self.is_used(tab)) {
             facts.push(format!("{width} × {height}"));
             facts.push(match bytes {
                 0..1_000 => format!("{bytes} B"),
@@ -2133,7 +2428,7 @@ impl Workspace {
         let (reading, scroll, grab) = (body.reading, body.scroll.clone(), body.grab.clone());
         let mut menu = Self::note_menu(path);
         let mark = if self.image_wikilinks { "check" } else { "square" };
-        menu.insert(3, (mark, "Wikilinks for images", Cmd::ToggleImageLinks));
+        menu.insert(4, (mark, "Wikilinks for images", Cmd::ToggleImageLinks));
         let view = if reading {
             self.button("pen-line", "Edit", false, Cmd::ToggleReading, cx)
         } else {
@@ -2142,6 +2437,10 @@ impl Workspace {
         let (words, chars) = self.stats;
         let links = self.backlinks.len();
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let facts = match self.is_used(tab) {
+            true => vec![plural(links, "backlink"), plural(words, "word"), plural(chars, "character")],
+            false => vec![],
+        };
         let editor = tab.body.clone();
         div()
             .relative()
@@ -2188,7 +2487,7 @@ impl Workspace {
                     )
                     .child(scrollbar(scroll.clone(), grab)),
             )
-            .child(Self::render_status(vec![plural(links, "backlink"), plural(words, "word"), plural(chars, "character")], theme))
+            .child(Self::render_status(facts, theme))
     }
 
     fn render_blank(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -2647,30 +2946,35 @@ impl Render for Workspace {
         // The note always keeps a readable width, however far the sidebars were dragged.
         let open = |on: bool, width: f32| if on { width } else { 0. };
         let wanted = open(self.left.is_some(), self.settings.left) + open(self.right.is_some(), self.settings.right);
-        let room = (f32::from(window.viewport_size().width) - 44. - 360.).max(120.);
+        let split = self.is_split();
+        let total = f32::from(window.viewport_size().width) - 44.;
+        let room = (total - if split { 2. * NARROWEST } else { 360. }).max(120.);
         let scale = (room / wanted.max(1.)).min(1.);
         self.shown = (self.settings.left * scale, self.settings.right * scale);
-        let content = match self.tabs.get(self.active) {
-            Some(tab) if tab.path.is_some() => {
-                let path = tab.path.as_deref().unwrap();
-                match &tab.pdf {
-                    Some(pdf) => self.render_pdf(tab, path, pdf, cx),
-                    None if is_picture(path) => self.render_picture(tab, path, cx),
-                    None => self.render_note(tab, path, cx),
-                }
-                .into_any_element()
-            }
-            _ => self.render_blank(cx).into_any_element(),
-        };
+        let left = open(self.left.is_some() && known, self.shown.0);
+        let width = (total - left - open(self.right.is_some() && known, self.shown.1)).max(1.);
+        self.middle = (44. + left, width);
+        // Neither side gets too narrow to read.
+        let least = (NARROWEST / width).min(0.5);
+        let share = self.settings.split.clamp(least, 1. - least);
+        let share = (width * share).round();
         let main = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
-            .flex_col()
             .bg(theme.bg)
-            .child(self.render_tabs(client, cx))
-            .child(content);
+            .map(|d| match split {
+                false => d.child(self.render_side(false, client, cx).flex_1()),
+                true => d
+                    .child(self.render_side(false, client, cx).flex_none().w(px(share)))
+                    .child(self.render_side(true, client, cx).flex_1().border_l_1().border_color(theme.border))
+                    // Last, to be on top of both.
+                    .child(
+                        div().absolute().top_0().left(px(share)).w(px(1.)).h_full().child(self.edge(DraggedEdge::Middle, cx)),
+                    ),
+            });
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -2691,6 +2995,7 @@ impl Render for Workspace {
                 match event.drag(cx) {
                     DraggedEdge::Left => this.settings.left = (x - 44.).clamp(180., 480.),
                     DraggedEdge::Right => this.settings.right = (width - x).clamp(200., 480.),
+                    DraggedEdge::Middle => this.settings.split = ((x - this.middle.0) / this.middle.1).clamp(0.1, 0.9),
                 }
                 cx.notify();
             }))

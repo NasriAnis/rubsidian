@@ -334,9 +334,13 @@ impl PdfView {
         self.sizes.len()
     }
 
-    /// The page at the upper part of the screen, from 0.
+    /// The page at the upper part of the screen, from 0. At the end, that is the last one.
     pub fn current_page(&self) -> usize {
-        self.page_at(self.view.height / 3. - self.scroll.offset().y)
+        let (down, most) = (-self.scroll.offset().y, self.extent().height - self.view.height);
+        if most > px(1.) && down >= most - px(1.) {
+            return self.places.len().saturating_sub(1);
+        }
+        self.page_at(self.view.height / 3. + down)
     }
 
     /// 1 when pages are as large as on paper.

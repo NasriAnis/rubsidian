@@ -49,6 +49,8 @@ of four warm starts, until the first frame. Your numbers will differ.</sub>
 - Images from `![[wikilinks]]` and `![Markdown](links.png)`; Ctrl+V pastes them, saved where the vault's Obsidian settings say, or in `Attachments`
 - Pictures open in tabs from the file tree, Ctrl+O, or a note (click when reading, Ctrl+click when editing); renaming one updates the notes that show it
 - PDF files open in tabs too: scroll, zoom with Ctrl+wheel or Ctrl+Plus and Minus, select and copy text. `[[paper.pdf#page=3]]` opens a page
+- Two sides next to each other with `Ctrl+\`, for two notes, a note and a PDF, or two places in one note. Tabs can be
+  dragged from side to side, and F6 switches between them
 - Settings with Ctrl+, for the theme, default view, text size, daily notes and how images are saved
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
