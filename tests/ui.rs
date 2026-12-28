@@ -574,6 +574,79 @@ fn images_can_be_pasted() {
     assert_eq!(ui.read("CPU/T.md"), "/no/such.png");
 }
 
+#[test]
+fn pictures_open_and_stay_untouched() {
+    let mut ui = Ui::new(false, true);
+    let dir = ui.dir.path().to_path_buf();
+    fs::create_dir_all(dir.join("Pics")).unwrap();
+    let pic = dir.join("Pics/chart.png");
+    image::RgbaImage::from_fn(1600, 900, |x, y| image::Rgba([(x / 7) as u8, (y / 4) as u8, 160, 255])).save(&pic).unwrap();
+    fs::write(dir.join("Pics/broken.png"), "not a picture").unwrap();
+    let bytes = fs::read(&pic).unwrap();
+    fs::write(dir.join("T.md"), "![[chart.png|400]]\n\n[plain](Pics/chart.png) and [[chart.png]]\n").unwrap();
+    ui.wait(2100);
+    let title = |ui: &mut Ui| ui.cx.update(|cx| ui.workspace.read(cx).open_file());
+    let at = |path: &str| Some(PathBuf::from(path));
+
+    // Nothing that edits text reaches the file.
+    ui.run(Cmd::OpenNote("Pics/chart.png".into()));
+    ui.shot("dark-picture");
+    ui.type_text("abc");
+    ui.keys("enter ctrl-v ctrl-e ctrl-s backspace");
+    ui.type_text("abc");
+    ui.run(Cmd::Editor(Op::InsertTable));
+    ui.run(Cmd::Editor(Op::Paste));
+    ui.wait(2100);
+    ui.run(Cmd::OpenNote("Pics/broken.png".into()));
+    ui.shot("dark-picture-broken");
+    ui.type_text("x");
+    ui.wait(2100);
+    assert_eq!(fs::read(&pic).unwrap(), bytes);
+    assert_eq!(ui.read("Pics/broken.png"), "not a picture");
+    ui.keys("alt-left");
+    assert_eq!(title(&mut ui), at("Pics/chart.png"));
+
+    // In a note, a click edits; Ctrl+click opens a tab. When reading, a click opens.
+    ui.run(note("T.md"));
+    ui.click(450., 260., MouseButton::Left);
+    assert_eq!(title(&mut ui), at("T.md"));
+    ui.shot("dark-picture-note");
+    ui.click(450., 260., MouseButton::Right);
+    ui.shot("dark-picture-menu");
+    ui.keys("escape");
+    for down in [true, false] {
+        let (button, position, modifiers) = (MouseButton::Left, point(px(450.), px(260.)), Modifiers::control());
+        let event = match down {
+            true => PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, ..Default::default() }),
+            false => PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1, ..Default::default() }),
+        };
+        ui.cx.update_window(ui.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+        ui.settle();
+    }
+    assert_eq!(title(&mut ui), at("Pics/chart.png"));
+    ui.keys("ctrl-w");
+    ui.run(note("T.md"));
+    ui.run(Cmd::ToggleReading);
+    ui.click(450., 260., MouseButton::Left);
+    assert_eq!(title(&mut ui), at("Pics/chart.png"));
+
+    // Renaming keeps the ending and the links; deleting closes the tab.
+    ui.run(Cmd::RenameCurrent);
+    ui.keys("ctrl-a");
+    ui.type_text("My graph");
+    ui.keys("enter");
+    assert_eq!(title(&mut ui), at("Pics/My graph.png"));
+    assert_eq!(fs::read(dir.join("Pics/My graph.png")).unwrap(), bytes);
+    assert_eq!(ui.read("T.md"), "![[My graph.png|400]]\n\n[plain](Pics/My%20graph.png) and [[My graph.png]]\n");
+    ui.keys("ctrl-o");
+    ui.type_text("graph");
+    ui.shot("dark-picture-picker");
+    ui.keys("escape");
+    ui.run(Cmd::DeleteCurrent);
+    assert_eq!(fs::read(dir.join(".trash/My graph.png")).unwrap(), bytes);
+    assert_ne!(title(&mut ui), at("Pics/My graph.png"));
+}
+
 fn option(title: &str) -> usize {
     rubsidian::settings::OPTIONS.iter().position(|o| o.title == title).unwrap()
 }

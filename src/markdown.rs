@@ -2,6 +2,7 @@
 //! mapping between source and displayed byte offsets that editing needs.
 use crate::math::Formula;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Text style bits, one set per displayed byte.
@@ -72,6 +73,8 @@ pub enum Target {
     Note(String),
     Url(String),
     Tag(String),
+    /// A picture shown in the note, by its full path.
+    Picture(PathBuf),
 }
 
 #[derive(Debug)]
@@ -318,7 +321,7 @@ pub fn continuation(line: &str) -> Option<(String, bool)> {
 /// Whether a link target is an image file of the vault.
 fn is_picture(target: &str) -> bool {
     let ext = target.rsplit('.').next().unwrap_or("").to_lowercase();
-    !target.contains("://") && ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
+    !target.contains("://") && crate::vault::PICTURES.contains(&ext.as_str())
 }
 
 /// An `![[embed]]` or `![label](address)`.
@@ -326,25 +329,74 @@ struct Embed {
     len: usize,
     label: Range<usize>,
     target: String,
+    /// The target as it is written.
+    address: Range<usize>,
     size: Option<(f32, Option<f32>)>,
+}
+
+/// A link in a text: all of it, just its address, and whether it is a wikilink.
+pub struct Address {
+    pub link: Range<usize>,
+    pub address: Range<usize>,
+    pub wikilink: bool,
+}
+
+/// Every `[[link]]` and `[label](address)`, embedded or not.
+pub fn addresses(text: &str) -> Vec<Address> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find('[') {
+        let start = at + open;
+        let line = text[start..].split('\n').next().unwrap_or("");
+        match bracket(line) {
+            Some(link) => {
+                let embedded = text[..start].ends_with('!');
+                found.push(Address {
+                    link: start - embedded as usize..start + link.len,
+                    address: start + link.address.start..start + link.address.end,
+                    wikilink: line.starts_with("[["),
+                });
+                at = start + link.len;
+            }
+            None => at = start + 1,
+        }
+    }
+    found
 }
 
 /// The embed that `s` starts with.
 fn embed(s: &str) -> Option<Embed> {
+    let link = bracket(s.strip_prefix('!')?)?;
+    let after = |range: Range<usize>| range.start + 1..range.end + 1;
+    Some(Embed { len: link.len + 1, label: after(link.label), address: after(link.address), ..link })
+}
+
+/// The link that `s` starts with.
+fn bracket(s: &str) -> Option<Embed> {
+    let within = |part: &str| {
+        let start = part.as_ptr() as usize - s.as_ptr() as usize;
+        start..start + part.len()
+    };
     let size = |label: &str| {
         let label = label.trim();
         let (w, h) = label.split_once('x').map_or((label, None), |(w, h)| (w, Some(h)));
         let number = |n: &str| n.parse::<u16>().ok().filter(|n| *n > 0).map(f32::from);
         Some((number(w)?, h.and_then(number)))
     };
-    if let Some(inner) = s.strip_prefix("![[") {
+    if let Some(inner) = s.strip_prefix("[[") {
         let len = inner.find("]]").filter(|len| *len > 0)?;
         let mut parts = inner[..len].split('|');
-        let target = parts.next()?.split('#').next()?.trim().to_string();
-        return Some(Embed { len: len + 5, label: 3..3 + len, target, size: parts.next_back().and_then(size) });
+        let target = parts.next()?.split('#').next()?.trim();
+        return Some(Embed {
+            len: len + 4,
+            label: 2..2 + len,
+            target: target.to_string(),
+            address: within(target),
+            size: parts.next_back().and_then(size),
+        });
     }
-    let mid = s.strip_prefix("![")?.find("](")? + 2;
-    let label = &s[2..mid];
+    let mid = s.strip_prefix('[')?.find("](")? + 1;
+    let label = &s[1..mid];
     if label.contains('[') {
         return None;
     }
@@ -366,8 +418,9 @@ fn embed(s: &str) -> Option<Embed> {
     let address = address.strip_prefix('<').and_then(|a| a.strip_suffix('>')).unwrap_or(address);
     Some(Embed {
         len: start + end + 1,
-        label: if label.is_empty() { start..start + end } else { 2..mid },
+        label: if label.is_empty() { start..start + end } else { 1..mid },
         target: address.to_string(),
+        address: within(address),
         size: label.rsplit_once('|').and_then(|(_, label)| size(label)),
     })
 }
@@ -914,6 +967,19 @@ fn closing(s: &str, c: char, width: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_are_found() {
+        let text = "a [[x.png|300]] ![[y z.png]]\n[l](<a b.png>) [o [n](c.png \"t\") ![](d(1).png) [[]] [";
+        let found: Vec<_> = addresses(text).into_iter().map(|a| (&text[a.link], &text[a.address], a.wikilink)).collect();
+        assert_eq!(found, [
+            ("[[x.png|300]]", "x.png", true),
+            ("![[y z.png]]", "y z.png", true),
+            ("[l](<a b.png>)", "a b.png", false),
+            ("[n](c.png \"t\")", "c.png", false),
+            ("![](d(1).png)", "d(1).png", false),
+        ]);
+    }
 
     fn show(src: &str, selection: Option<Range<usize>>) -> Line {
         let ctx = contexts(src).remove(0);

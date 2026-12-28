@@ -1,4 +1,5 @@
 //! The vault: a plain folder of Markdown files. All paths here are relative to its root.
+use crate::markdown;
 use anyhow::{Context as _, Result, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -35,6 +36,19 @@ pub struct Mention {
 
 pub fn is_note(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+/// Endings of the image files that can be shown.
+pub const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+pub fn is_picture(path: &Path) -> bool {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    PICTURES.contains(&ext.as_str())
+}
+
+/// What a file is called on screen. Notes go without their `.md`.
+pub fn label(path: &Path) -> String {
+    if is_note(path) { stem(path) } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
 }
 
 pub fn stem(path: &Path) -> String {
@@ -170,13 +184,26 @@ impl Vault {
         relative.and_then(|path| self.resolve(&link_path(&path))).or_else(|| self.resolve(target)).or_else(|| self.resolve(name))
     }
 
+    /// The pictures in the vault.
+    pub fn pictures(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().filter(|path| is_picture(path))
+    }
+
+    /// Whether `path` is a note or picture that is there to open.
+    pub fn can_open(&self, path: &Path) -> bool {
+        self.notes.contains_key(path) || is_picture(path) && self.has_file(path)
+    }
+
+    fn has_file(&self, path: &Path) -> bool {
+        self.files.binary_search_by(|f| f.as_path().cmp(path)).is_ok()
+    }
+
     /// Absolute path of the file a link in `from` points to: relative to the note, from
     /// the top of the vault, or just by name wherever it is.
     pub fn resolve_file(&self, from: &Path, target: &str) -> Option<PathBuf> {
         let plain = decode(target);
-        let has = |path: &Path| self.files.binary_search_by(|f| f.as_path().cmp(path)).is_ok();
         let paths = [Some(PathBuf::from(target)), beside(from, &plain), beside(Path::new(""), &plain)];
-        let found = paths.into_iter().flatten().find(|path| has(path)).or_else(|| {
+        let found = paths.into_iter().flatten().find(|path| self.has_file(path)).or_else(|| {
             let name = Path::new(&plain).file_name()?.to_string_lossy().to_lowercase();
             let same = |f: &&PathBuf| f.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == name);
             self.files.iter().find(same).cloned()
@@ -217,13 +244,8 @@ impl Vault {
             let unique = self.files.iter().filter(|f| f.file_name() == file.file_name()).count() < 2;
             return format!("![[{}]]", if unique { name.into_owned() } else { link_path(file) });
         }
-        let folder: Vec<_> = from.parent().into_iter().flat_map(Path::components).collect();
-        let parts: Vec<_> = file.components().collect();
-        let shared = folder.iter().zip(&parts).take_while(|(a, b)| a == b).count();
-        let down = parts[shared..].iter().map(|part| encode(&part.as_os_str().to_string_lossy()));
-        let path: Vec<String> = folder[shared..].iter().map(|_| "..".to_string()).chain(down).collect();
         let label = stem(file).replace(['[', ']', '|'], " ");
-        format!("![{label}]({})", path.join("/"))
+        format!("![{label}]({})", address(from, file))
     }
 
     /// Shortest link text that still resolves to `path`.
@@ -234,6 +256,22 @@ impl Vault {
 
     pub fn backlinks(&self, target: &Path) -> Vec<Mention> {
         let mut found = Vec::new();
+        if !is_note(target) {
+            let (name, full) = (label(target).to_lowercase(), self.root.join(target));
+            for (path, note) in &self.notes {
+                for link in markdown::addresses(&note.text) {
+                    let address = &note.text[link.address];
+                    // Looking a file up takes longer than ruling it out by its name.
+                    if !address.contains("://")
+                        && decode(address).to_lowercase().ends_with(&name)
+                        && self.resolve_file(path, address).as_ref() == Some(&full)
+                    {
+                        found.push(mention(path, &note.text, link.link));
+                    }
+                }
+            }
+            return found;
+        }
         let mut resolved = HashMap::new();
         for (path, note) in &self.notes {
             if path == target {
@@ -352,6 +390,56 @@ impl Vault {
         }
         edits
     }
+
+    /// Like `relink`, for the pictures and other files that `moved` gives a new path.
+    pub fn relink_files(&self, moved: &dyn Fn(&Path) -> PathBuf) -> Vec<(PathBuf, String)> {
+        let mut edits = Vec::new();
+        if self.files.iter().all(|file| moved(file) == *file) {
+            return edits;
+        }
+        for (path, note) in &self.notes {
+            let mut out = String::new();
+            let mut copied = 0;
+            for link in markdown::addresses(&note.text) {
+                let old = &note.text[link.address.clone()];
+                if !old.contains('.') || old.contains("://") || self.resolve_from(path, old).is_some() {
+                    continue;
+                }
+                let Some(full) = self.resolve_file(path, old) else { continue };
+                let file = full.strip_prefix(&self.root).unwrap_or(&full);
+                let to = moved(file);
+                if to == file {
+                    continue;
+                }
+                let new = if !link.wikilink {
+                    address(&moved(path), &to)
+                } else {
+                    let taken = self.files.iter().any(|f| f != file && f.file_name() == to.file_name());
+                    if old.contains('/') || taken { link_path(&to) } else { label(&to) }
+                };
+                if old != new && (link.wikilink || decode(old) != decode(&new)) {
+                    out.push_str(&note.text[copied..link.address.start]);
+                    out.push_str(&new);
+                    copied = link.address.end;
+                }
+            }
+            if copied > 0 {
+                out.push_str(&note.text[copied..]);
+                edits.push((path.clone(), out));
+            }
+        }
+        edits
+    }
+}
+
+/// `file` as a Markdown link in the note `from` spells it.
+fn address(from: &Path, file: &Path) -> String {
+    let folder: Vec<_> = from.parent().into_iter().flat_map(Path::components).collect();
+    let parts: Vec<_> = file.components().collect();
+    let shared = folder.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+    let down = parts[shared..].iter().map(|part| encode(&part.as_os_str().to_string_lossy()));
+    let path: Vec<String> = folder[shared..].iter().map(|_| "..".to_string()).chain(down).collect();
+    path.join("/")
 }
 
 /// Whether `name` can be a note or folder name that links can also spell.
@@ -501,6 +589,28 @@ mod tests {
         v = Vault::scan(dir.path(), None);
         assert!(v.files.contains(&added));
         assert_eq!(decode("100% %zz %C3%A9"), "100% %zz é");
+    }
+
+    #[test]
+    fn links_to_pictures_follow_renames() {
+        let (_dir, v) = vault(&[
+            ("CPU/a.md", "![[old.png|300]] ![x](../Pics/old.png) [l](../Pics/old.png) ![[other.png]] ![w](https://x.y/old.png) é"),
+            ("Pics/b.md", "![](old.png) ![[Pics/old.png]] `v1.0` [[a]]"),
+            ("Pics/old.png", ""),
+            ("Pics/other.png", ""),
+        ]);
+        let old = Path::new("Pics/old.png");
+        assert_eq!(v.backlinks(old).len(), 5);
+        let one = |p: &Path| if p == old { "Pics/new (1).png".into() } else { p.to_path_buf() };
+        let edits = v.relink_files(&one);
+        assert_eq!(edits[0].1, "![[new (1).png|300]] ![x](../Pics/new%20%281%29.png) [l](../Pics/new%20%281%29.png) ![[other.png]] ![w](https://x.y/old.png) é");
+        assert_eq!(edits[1].1, "![](new%20%281%29.png) ![[Pics/new (1).png]] `v1.0` [[a]]");
+        // A note that moves along with its picture keeps a link that still works.
+        let all = |p: &Path| p.strip_prefix("Pics").map_or(p.to_path_buf(), |rest| Path::new("Art").join(rest));
+        let edits = v.relink_files(&all);
+        assert_eq!(edits[1].1, "![](old.png) ![[Art/old.png]] `v1.0` [[a]]");
+        assert!(edits[0].1.starts_with("![[old.png|300]] ![x](../Art/old.png)"));
+        assert!(v.relink_files(&|p| p.to_path_buf()).is_empty());
     }
 
     #[test]

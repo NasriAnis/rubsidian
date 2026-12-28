@@ -136,8 +136,8 @@ pub enum Event {
     Open { target: Target, new_tab: bool },
     /// Images were pasted.
     Attach(Vec<Attachment>),
-    /// The text was right-clicked.
-    Menu(Point<Pixels>),
+    /// The text, or a picture in it, was right-clicked.
+    Menu(Point<Pixels>, Option<PathBuf>),
 }
 
 pub enum Attachment {
@@ -1008,6 +1008,7 @@ impl Editor {
         }
         cx.stop_propagation();
         window.focus(&self.focus, cx);
+        let picture = self.picture_at(event.position);
         let offset = self.offset_at(event.position);
         if self.selected.is_empty() || offset < self.selected.start || offset > self.selected.end {
             self.goal_x = None;
@@ -1015,7 +1016,7 @@ impl Editor {
             self.reveal = None;
         }
         self.suggest = None;
-        cx.emit(Event::Menu(event.position));
+        cx.emit(Event::Menu(event.position, picture));
     }
 
     fn scroll_by(&self, by: Pixels) {
@@ -1024,7 +1025,18 @@ impl Editor {
         self.scroll.set_offset(point(offset.x, y));
     }
 
+    fn picture_at(&self, position: Point<Pixels>) -> Option<PathBuf> {
+        let at = position - self.bounds.origin;
+        let index = self.row_at(at.y);
+        let at = at - point(px(0.), *self.tops.get(index)?);
+        self.rows[index].images.iter().find(|(_, place)| place.contains(&at)).map(|(path, _)| path.clone())
+    }
+
+    /// The link at `position`, and whether a plain click there is for editing instead.
     fn link_at(&self, position: Point<Pixels>) -> Option<(Target, bool)> {
+        if let Some(path) = self.picture_at(position) {
+            return Some((Target::Picture(path), true));
+        }
         let at = position - self.bounds.origin;
         let index = self.row_at(at.y);
         let row = self.rows.get(index)?;
@@ -1424,7 +1436,7 @@ impl Editor {
 }
 
 /// Size of an image as it is shown, going by its content rather than its name.
-fn image_size(path: &Path) -> Option<(f32, f32)> {
+pub(crate) fn image_size(path: &Path) -> Option<(f32, f32)> {
     use image::ImageDecoder;
     use image::metadata::Orientation::*;
     let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
@@ -2016,7 +2028,8 @@ impl Element for Surface {
                 .update(cx, |editor, cx| {
                     editor.mouse_move(event, cx);
                     if hitbox.is_hovered(window) {
-                        let hand = editor.link_at(event.position).is_some() || editor.task_at(event.position).is_some();
+                        let link = editor.link_at(event.position);
+                        let hand = link.is_some_and(|(_, revealed)| !revealed || editor.reading) || editor.task_at(event.position).is_some();
                         if last_hand.replace(hand) != hand {
                             cx.notify();
                         }

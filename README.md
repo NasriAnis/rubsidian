@@ -44,6 +44,7 @@ of four warm starts, until the first frame. Your numbers will differ.</sub>
 - `[[links]]` with completion, tags, tasks, callouts, code, tables, images, properties
 - Tables edited in place: Tab and Enter move between cells and add rows, right-click adds or deletes rows and columns
 - Images from `![[wikilinks]]` and `![Markdown](links.png)`; Ctrl+V pastes them, saved where the vault's Obsidian settings say, or in `Attachments`
+- Pictures open in tabs from the file tree, Ctrl+O, or a note (click when reading, Ctrl+click when editing); renaming one updates the notes that show it
 - Settings with Ctrl+, for the theme, default view, text size, daily notes and how images are saved
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark

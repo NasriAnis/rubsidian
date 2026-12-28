@@ -1,11 +1,11 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
-use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, popup_shadow};
+use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, image_size, popup_shadow};
 use crate::markdown::{self, Target};
 pub use crate::settings::Settings;
 use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, OPTIONS, OpenIn, valid_folder};
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
-use crate::vault::{self, Mention, Note, Vault, stem};
+use crate::vault::{self, Mention, Note, Vault, is_note, is_picture, label, stem};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,8 @@ pub enum Cmd {
     Forward,
     OpenNote(PathBuf),
     OpenInNewTab(PathBuf),
+    /// Hands a file to the system's own program for it.
+    OpenOutside(PathBuf),
     OpenVault,
     StarterVault,
     QuickOpen,
@@ -172,9 +174,12 @@ struct Panel {
     scroll: ScrollHandle,
 }
 
+/// Icon, label and command of each entry.
+type MenuItems = Vec<(&'static str, &'static str, Cmd)>;
+
 struct Menu {
     at: Point<Pixels>,
-    items: Vec<(&'static str, &'static str, Cmd)>,
+    items: MenuItems,
 }
 
 struct Renaming {
@@ -219,6 +224,8 @@ pub struct Workspace {
     backlinks: Vec<Mention>,
     outline: Vec<(usize, usize, String)>,
     stats: (usize, usize),
+    /// Width, height and file size of the open picture.
+    picture: Option<(f32, f32, u64)>,
     picker: Option<Picker>,
     panel: Option<Panel>,
     menu: Option<Menu>,
@@ -310,6 +317,7 @@ impl Workspace {
             backlinks: vec![],
             outline: vec![],
             stats: (0, 0),
+            picture: None,
             picker: None,
             panel: None,
             menu: None,
@@ -323,7 +331,7 @@ impl Workspace {
         if let Some(root) = settings.vault.filter(|root| root.is_dir()) {
             this.open_vault(root, window, cx);
             for path in settings.tabs.iter().filter(|_| settings.reopen) {
-                if this.vault().notes.contains_key(path) {
+                if this.vault().can_open(path) {
                     this.open(path, true, window, cx);
                 }
             }
@@ -386,7 +394,7 @@ impl Workspace {
     fn rebuild_tree(&mut self) {
         let vault = self.vault();
         let mut children: HashMap<&Path, Vec<(&PathBuf, bool)>> = HashMap::new();
-        for (path, folder) in vault.folders.iter().map(|p| (p, true)).chain(vault.notes.keys().map(|p| (p, false))) {
+        for (path, folder) in vault.folders.iter().map(|p| (p, true)).chain(vault.notes.keys().chain(vault.pictures()).map(|p| (p, false))) {
             children.entry(path.parent().unwrap_or(Path::new(""))).or_default().push((path, folder));
         }
         for list in children.values_mut() {
@@ -420,6 +428,11 @@ impl Workspace {
             Some(path) => self.vault().backlinks(&path),
             None => vec![],
         };
+        self.picture = self.current_path().filter(|path| is_picture(path)).and_then(|path| {
+            let full = self.vault().root.join(path);
+            let (width, height) = image_size(&full)?;
+            Some((width, height, std::fs::metadata(&full).ok()?.len()))
+        });
         self.refresh_text(cx);
     }
 
@@ -445,6 +458,11 @@ impl Workspace {
 
     // ---- tabs and files ---------------------------------------------------
 
+    /// The note or picture in front.
+    pub fn open_file(&self) -> Option<PathBuf> {
+        self.current_path()
+    }
+
     fn current_path(&self) -> Option<PathBuf> {
         self.tabs.get(self.active)?.path.clone()
     }
@@ -456,7 +474,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
         let mut raw = String::new();
-        if let Some(path) = &path {
+        // A picture's tab has an empty text that is never shown or saved.
+        if let Some(path) = path.as_ref().filter(|path| !is_picture(path)) {
             match std::fs::read(self.vault().root.join(path)).map(String::from_utf8) {
                 Ok(Ok(text)) => raw = text,
                 Ok(Err(_)) => {
@@ -522,8 +541,11 @@ impl Workspace {
                 Event::Open { target, new_tab } => this.follow(target.clone(), *new_tab, window, cx),
                 Event::Cancel => this.run(Cmd::Dismiss, window, cx),
                 Event::Attach(images) => this.attach(id, images, cx),
-                Event::Menu(at) => {
-                    let items = this.text_menu(cx);
+                Event::Menu(at, picture) => {
+                    let mut items = this.text_menu(cx);
+                    if let Some(path) = picture.as_ref().and_then(|p| p.strip_prefix(&this.vault().root).ok()) {
+                        items.insert(0, ("image", "Open picture", Cmd::OpenNote(path.to_path_buf())));
+                    }
                     this.open_menu(*at, items, cx);
                 }
                 _ => {}
@@ -582,7 +604,7 @@ impl Workspace {
         let (mut behind, mut ahead) = (tab.back.clone(), tab.forward.clone());
         let (from, to) = if back { (&mut behind, &mut ahead) } else { (&mut ahead, &mut behind) };
         let vault = self.vault.borrow().clone();
-        let Some(path) = std::iter::from_fn(|| from.pop()).find(|p| vault.notes.contains_key(p)) else { return };
+        let Some(path) = std::iter::from_fn(|| from.pop()).find(|p| vault.can_open(p)) else { return };
         to.extend(tab.path.clone());
         if self.tabs.iter().any(|t| t.path.as_ref() == Some(&path)) {
             return self.open(&path, false, window, cx);
@@ -616,14 +638,14 @@ impl Workspace {
                 self.tree_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
             }
         }
-        let name = self.current_path().map(|p| format!("{} – ", stem(&p))).unwrap_or_default();
+        let name = self.current_path().map(|p| format!("{} – ", label(&p))).unwrap_or_default();
         window.set_window_title(&format!("{name}Rubsidian"));
         self.refresh_note(cx);
         self.focus_active(window, cx);
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.get(self.active).filter(|t| t.path.is_some()) {
+        match self.tabs.get(self.active).filter(|t| t.path.as_deref().is_some_and(is_note)) {
             Some(tab) => window.focus(&tab.body.read(cx).focus.clone(), cx),
             None => window.focus(&self.focus, cx),
         }
@@ -653,6 +675,11 @@ impl Workspace {
                 self.search.update(cx, |search, cx| search.set_text(&tag, cx));
                 self.refresh_search(cx);
             }
+            Target::Picture(file) => {
+                if let Ok(path) = file.strip_prefix(&self.vault().root) {
+                    self.open(path, new_tab, window, cx);
+                }
+            }
             Target::Note(name) => {
                 let (note, heading) = name.split_once('#').unwrap_or((&name, ""));
                 let from = self.current_path().unwrap_or_default();
@@ -660,6 +687,9 @@ impl Workspace {
                 if path.is_none()
                     && let Some(file) = self.vault().resolve_file(&from, &name)
                 {
+                    if is_picture(&file) {
+                        return self.follow(Target::Picture(file), new_tab, window, cx);
+                    }
                     return cx.open_with_system(&file);
                 }
                 match path {
@@ -796,7 +826,7 @@ impl Workspace {
     fn save(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let vault = self.vault();
         let tab = &mut self.tabs[index];
-        let Some(path) = tab.path.clone().filter(|_| tab.dirty) else { return true };
+        let Some(path) = tab.path.clone().filter(|path| tab.dirty && !is_picture(path)) else { return true };
         let full = vault.root.join(&path);
         let text = tab.body.read(cx).text().to_string();
         let mut conflict = None;
@@ -841,7 +871,7 @@ impl Workspace {
         let vault = self.vault();
         let mut gone = false;
         for tab in self.tabs.iter_mut().filter(|t| !t.dirty) {
-            let Some(path) = &tab.path else { continue };
+            let Some(path) = tab.path.as_ref().filter(|path| !is_picture(path) || !vault.can_open(path)) else { continue };
             match vault.notes.get(path) {
                 Some(note) => {
                     let text = note.text.replace("\r\n", "\n");
@@ -897,11 +927,14 @@ impl Workspace {
         if !vault::valid_name(name) {
             return self.say(r#"Names cannot start with a dot or contain / \ : * ? " < > | # ^ [ ]"#, cx);
         }
-        let to = path.with_file_name(if folder { name.to_string() } else { format!("{name}.md") });
+        let to = path.with_file_name(match path.extension() {
+            Some(ext) if !folder => format!("{name}.{}", ext.to_string_lossy()),
+            _ => name.to_string(),
+        });
         self.relocate(path, &to, window, cx);
     }
 
-    /// Moves a note or folder and keeps links and open tabs pointing at it.
+    /// Moves a note, picture or folder and keeps links and open tabs pointing at it.
     fn relocate(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.save_all(cx);
         if from == to || to.starts_with(from) || self.tabs.iter().any(|t| t.dirty) {
@@ -921,6 +954,7 @@ impl Workspace {
                 edits.insert(path, text);
             }
         }
+        edits.extend(scratch.relink_files(&moved));
         if let Err(error) = self.vault().rename(from, to) {
             return self.say(format!("{error:#}"), cx);
         }
@@ -954,7 +988,7 @@ impl Workspace {
         }
         self.rescan(cx);
         self.reload_tabs(window, cx);
-        self.say(format!("Moved “{}” to .trash in this vault", stem(path)), cx);
+        self.say(format!("Moved “{}” to .trash in this vault", label(path)), cx);
     }
 
     fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1018,7 +1052,7 @@ impl Workspace {
             Cmd::NewNote => self.new_note(&folder, window, cx),
             Cmd::Editor(op) => {
                 self.focus_active(window, cx);
-                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.path.is_some()) {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.path.as_deref().is_some_and(is_note)) {
                     tab.body.clone().update(cx, |body, cx| body.perform(op, window, cx));
                 }
             }
@@ -1051,6 +1085,7 @@ impl Workspace {
             Cmd::Forward => self.step(false, window, cx),
             Cmd::OpenNote(path) => self.open(&path, false, window, cx),
             Cmd::OpenInNewTab(path) => self.open(&path, true, window, cx),
+            Cmd::OpenOutside(path) => cx.open_with_system(&self.vault().root.join(path)),
             Cmd::OpenVault => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
@@ -1093,7 +1128,7 @@ impl Workspace {
             Cmd::ToggleLeft => self.left = self.left.is_none().then_some(self.last_left),
             Cmd::ToggleRight => self.right = self.right.is_none().then_some(self.last_right),
             Cmd::ToggleReading => {
-                if let Some(tab) = self.tabs.get(self.active) {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| !t.path.as_deref().is_some_and(is_picture)) {
                     tab.body.update(cx, |body, cx| {
                         body.reading = !body.reading;
                         cx.notify();
@@ -1144,7 +1179,11 @@ impl Workspace {
                 }
             }
             Cmd::CopyLink(path) => {
-                let link = format!("[[{}]]", self.vault().link_text(&path));
+                let vault = self.vault();
+                let link = match is_picture(&path) {
+                    true => vault.image_link(Path::new(""), &path, true),
+                    false => format!("[[{}]]", vault.link_text(&path)),
+                };
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
                 self.say("Link copied", cx);
             }
@@ -1253,11 +1292,13 @@ impl Workspace {
         let query = picker.query.read(cx).text().trim().to_string();
         let mut found: Vec<(i32, PickItem)> = Vec::new();
         if picker.files {
-            for path in vault.notes.keys() {
-                let label = stem(path);
+            for path in vault.notes.keys().chain(vault.pictures()) {
+                let label = label(path);
                 let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 let score = vault::fuzzy(&query, &label)
                     .or_else(|| Some(vault::fuzzy(&query, &path.to_string_lossy())? - 500));
+                // Pictures give way to notes that fit as well.
+                let score = score.map(|score| if is_picture(path) { score - 300 } else { score });
                 if let Some(score) = score {
                     found.push((score, PickItem { label, detail: folder, cmd: Cmd::OpenNote(path.clone()) }));
                 }
@@ -1282,13 +1323,13 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_menu(&mut self, at: Point<Pixels>, items: Vec<(&'static str, &'static str, Cmd)>, cx: &mut Context<Self>) {
+    fn open_menu(&mut self, at: Point<Pixels>, items: MenuItems, cx: &mut Context<Self>) {
         self.menu = Some(Menu { at, items });
         cx.notify();
     }
 
     /// What a right-click in the note offers.
-    fn text_menu(&self, cx: &App) -> Vec<(&'static str, &'static str, Cmd)> {
+    fn text_menu(&self, cx: &App) -> MenuItems {
         let Some(tab) = self.tabs.get(self.active) else { return vec![] };
         let body = tab.body.read(cx);
         let mut items = vec![];
@@ -1325,17 +1366,21 @@ impl Workspace {
         items.into_iter().map(|(icon, label, op)| (icon, label, Cmd::Editor(op))).collect()
     }
 
-    fn note_menu(path: &Path) -> Vec<(&'static str, &'static str, Cmd)> {
+    fn note_menu(path: &Path) -> MenuItems {
         let path = path.to_path_buf();
-        vec![
+        let mut items = vec![
             ("plus", "Open in new tab", Cmd::OpenInNewTab(path.clone())),
             ("link", "Copy link", Cmd::CopyLink(path.clone())),
             ("pencil", "Rename", Cmd::Rename(path.clone())),
-            ("trash", "Delete", Cmd::Delete(path)),
-        ]
+            ("trash", "Delete", Cmd::Delete(path.clone())),
+        ];
+        if is_picture(&path) {
+            items.insert(1, ("folder-open", "Open in another app", Cmd::OpenOutside(path)));
+        }
+        items
     }
 
-    fn folder_menu(path: &Path) -> Vec<(&'static str, &'static str, Cmd)> {
+    fn folder_menu(path: &Path) -> MenuItems {
         let path = path.to_path_buf();
         let mut items = vec![
             ("square-pen", "New note here", Cmd::NewNoteIn(path.clone())),
@@ -1569,9 +1614,10 @@ impl Workspace {
         let (folder, depth) = (*folder, *depth);
         let current = !folder && self.current_path().as_ref() == Some(path);
         let open = folder && self.expanded.contains(path);
-        let name = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { stem(path) };
+        let picture = !folder && is_picture(path);
+        let name = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { label(path) };
         let renaming = self.renaming.as_ref().filter(|r| r.path == *path).map(|r| r.input.clone());
-        let label = match &renaming {
+        let shown = match &renaming {
             Some(input) => div()
                 .flex_1()
                 .min_w_0()
@@ -1606,8 +1652,8 @@ impl Workspace {
             }))
             .child(div().w(px(20.)).flex_none().flex().justify_center().when(folder, |d| {
                 d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., theme.faint))
-            }))
-            .child(label)
+            }).when(picture, |d| d.child(icon("image", 13., theme.faint))))
+            .child(shown)
             .when(renaming.is_none(), |d| {
                 d.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if folder {
@@ -1726,9 +1772,10 @@ impl Workspace {
             }
         };
         let count = self.backlinks.len();
+        let what = if self.current_path().is_some_and(|path| is_picture(&path)) { "picture" } else { "note" };
         let title = match pane {
-            RightPane::Backlinks if count == 1 => "1 link to this note".to_string(),
-            RightPane::Backlinks => format!("{count} links to this note"),
+            RightPane::Backlinks if count == 1 => format!("1 link to this {what}"),
+            RightPane::Backlinks => format!("{count} links to this {what}"),
             RightPane::Outline => "Outline".to_string(),
         };
         let shallowest = self.outline.iter().map(|(_, level, _)| *level).min().unwrap_or(1);
@@ -1846,7 +1893,7 @@ impl Workspace {
             .border_color(theme.border)
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                 let on = i == self.active;
-                let name = tab.path.as_deref().map(stem).unwrap_or("New tab".into());
+                let name = tab.path.as_deref().map(label).unwrap_or("New tab".into());
                 div()
                     .id(("tab", tab.id))
                     .group("tab")
@@ -1911,15 +1958,116 @@ impl Workspace {
             )
     }
 
-    fn render_note(&self, tab: &Tab, path: &Path, cx: &Context<Self>) -> impl IntoElement {
+    /// The line above a note or picture: where it is and what can be done with it.
+    fn render_header(&self, tab: &Tab, path: &Path, view: Option<Stateful<Div>>, menu: MenuItems, cx: &Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let nav = |name, label, cmd, usable: bool| self.button(name, label, false, cmd, cx).when(!usable, |d| d.opacity(0.4));
+        let folder = path.parent().map(|p| p.to_string_lossy().replace('/', " / ")).filter(|p| !p.is_empty());
+        div()
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .child(nav("arrow-left", "Back", Cmd::Back, !tab.back.is_empty()))
+            .child(nav("arrow-right", "Forward", Cmd::Forward, !tab.forward.is_empty()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(theme.faint)
+                    .children(folder.map(|f| div().truncate().child(format!("{f} / "))))
+                    .child(div().truncate().text_color(theme.muted).child(label(path))),
+            )
+            .children(view)
+            .child(
+                self.pane_tab("ellipsis-vertical", "More", false, cx, move |this, window, _| {
+                    let at = window.mouse_position();
+                    this.menu = Some(Menu { at, items: menu.clone() });
+                }),
+            )
+    }
+
+    /// The strip in the corner that sums up what is open.
+    fn render_status(facts: Vec<String>, theme: &Theme) -> Div {
+        div()
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_4()
+            .rounded_tl_lg()
+            .border_t_1()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .text_size(px(12.))
+            .text_color(theme.muted)
+            .children(facts)
+    }
+
+    fn render_picture(&self, tab: &Tab, path: &Path, cx: &Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let faint = theme.faint;
+        let links = self.backlinks.len();
+        let mut facts = vec![format!("{links} backlink{}", if links == 1 { "" } else { "s" })];
+        if let Some((width, height, bytes)) = self.picture {
+            facts.push(format!("{width} × {height}"));
+            facts.push(match bytes {
+                0..1_000 => format!("{bytes} B"),
+                1_000..1_000_000 => format!("{} KB", bytes / 1_000),
+                _ => format!("{:.1} MB", bytes as f64 / 1e6),
+            });
+        }
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.render_header(tab, path, None, Self::note_menu(path), cx))
+            .child(
+                div().flex_1().min_h_0().px(px(24.)).pt(px(8.)).pb(px(40.)).child(
+                    // Shrunk to fit, never blown up.
+                    img(self.vault().root.join(path))
+                        .id(("picture", tab.id))
+                        .size_full()
+                        .object_fit(ObjectFit::ScaleDown)
+                        .with_fallback(move || {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.))
+                                .text_color(faint)
+                                .child("This picture cannot be shown")
+                                .into_any_element()
+                        }),
+                ),
+            )
+            .child(Self::render_status(facts, theme))
+    }
+
+    fn render_note(&self, tab: &Tab, path: &Path, cx: &Context<Self>) -> Div {
         let theme = Theme::get(cx);
         let body = tab.body.read(cx);
         let (reading, scroll, grab) = (body.reading, body.scroll.clone(), body.grab.clone());
-        let nav = |name, label, cmd, usable: bool| self.button(name, label, false, cmd, cx).when(!usable, |d| d.opacity(0.4));
-        let folder = path.parent().map(|p| p.to_string_lossy().replace('/', " / ")).filter(|p| !p.is_empty());
         let mut menu = Self::note_menu(path);
         let mark = if self.image_wikilinks { "check" } else { "square" };
         menu.insert(3, (mark, "Wikilinks for images", Cmd::ToggleImageLinks));
+        let view = if reading {
+            self.button("pen-line", "Edit", false, Cmd::ToggleReading, cx)
+        } else {
+            self.button("book-open", "Read", false, Cmd::ToggleReading, cx)
+        };
         let (words, chars) = self.stats;
         let links = self.backlinks.len();
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
@@ -1930,39 +2078,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .h(px(40.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .child(nav("arrow-left", "Back", Cmd::Back, !tab.back.is_empty()))
-                    .child(nav("arrow-right", "Forward", Cmd::Forward, !tab.forward.is_empty()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .justify_center()
-                            .text_size(px(13.))
-                            .text_color(theme.faint)
-                            .children(folder.map(|f| div().truncate().child(format!("{f} / "))))
-                            .child(div().truncate().text_color(theme.muted).child(stem(path))),
-                    )
-                    .child(if reading {
-                        self.button("pen-line", "Edit", false, Cmd::ToggleReading, cx)
-                    } else {
-                        self.button("book-open", "Read", false, Cmd::ToggleReading, cx)
-                    })
-                    .child(
-                        self.pane_tab("ellipsis-vertical", "More", false, cx, move |this, window, _| {
-                            let at = window.mouse_position();
-                            this.menu = Some(Menu { at, items: menu.clone() });
-                        }),
-                    ),
-            )
+            .child(self.render_header(tab, path, Some(view), menu, cx))
             .child(
                 div()
                     .relative()
@@ -2001,27 +2117,7 @@ impl Workspace {
                     )
                     .child(scrollbar(scroll.clone(), grab)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .h(px(26.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .rounded_tl_lg()
-                    .border_t_1()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .bg(theme.panel)
-                    .text_size(px(12.))
-                    .text_color(theme.muted)
-                    .child(plural(links, "backlink"))
-                    .child(plural(words, "word"))
-                    .child(plural(chars, "character")),
-            )
+            .child(Self::render_status(vec![plural(links, "backlink"), plural(words, "word"), plural(chars, "character")], theme))
     }
 
     fn render_blank(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -2485,7 +2581,9 @@ impl Render for Workspace {
         self.shown = (self.settings.left * scale, self.settings.right * scale);
         let content = match self.tabs.get(self.active) {
             Some(tab) if tab.path.is_some() => {
-                self.render_note(tab, tab.path.as_deref().unwrap(), cx).into_any_element()
+                let path = tab.path.as_deref().unwrap();
+                if is_picture(path) { self.render_picture(tab, path, cx) } else { self.render_note(tab, path, cx) }
+                    .into_any_element()
             }
             _ => self.render_blank(cx).into_any_element(),
         };
