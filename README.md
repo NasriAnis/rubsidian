@@ -9,13 +9,28 @@ the look, icon and name are its own.
 
 ![A tour: typing Markdown, linking notes, formulas, tables, pasting an image, and settings](assets/demo/demo.gif)
 
-    cargo run --release                 # reopens the last vault
-    cargo run --release -- ~/my-vault   # opens a folder
+## Download
 
-PDF files need the PDFium library, which the downloads include. When building yourself, run
-`scripts/get-pdfium.sh` once.
+| System | File |
+| --- | --- |
+| Linux (x86_64) | [rubsidian-linux-x86_64.tar.gz](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-linux-x86_64.tar.gz) |
+| Windows (x86_64), experimental | [rubsidian-windows-x86_64.zip](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-windows-x86_64.zip) |
+| macOS (Apple Silicon), experimental | [rubsidian-macos-arm64.tar.gz](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-macos-arm64.tar.gz) |
 
-On Linux, `./install-linux.sh` adds the program, its icon and a menu entry for your user.
+Unpack the file, then:
+
+- **Linux:** run `./install-linux.sh` in the unpacked folder. It adds the program, its icon and a menu entry for your
+  user, without root. The download needs glibc 2.43 or newer (Ubuntu 26.04, current Arch); on an older system,
+  [build it yourself](#build-it-yourself).
+- **Windows:** open `rubsidian.exe`, and keep `pdfium.dll` next to it. The program is not signed, so Windows may warn
+  the first time: choose "More info", then "Run anyway".
+- **macOS:** move `Rubsidian.app` to Applications and open it. Apple has not checked the app, so macOS blocks it the
+  first time: allow it under System Settings, Privacy & Security, "Open Anyway".
+
+Rubsidian is developed on Linux. The Windows and macOS versions are built automatically and have not been tested by
+hand yet. If you try one, please [say how it went](https://github.com/NasriAnis/rubsidian/issues), also when it works.
+
+Then open any folder of Markdown files, such as your Obsidian vault.
 
 ## Light, fast, simple
 
@@ -70,14 +85,31 @@ If a note changes on disk while you edit it, the other version is kept as `<name
 | Alt+Left / Alt+Right | Back / forward |
 | F2 | Rename |
 
+## Build it yourself
+
+With a current stable [Rust](https://rustup.rs):
+
+    scripts/get-pdfium.sh               # once, for opening PDF files
+    cargo run --release                 # reopens the last vault
+    cargo run --release -- ~/my-vault   # opens a folder
+
+On Linux, `./install-linux.sh` installs what `cargo build --release` made. The packages needed for
+building on Ubuntu are listed under `LINUX_PACKAGES` in [build.yml](.github/workflows/build.yml).
+
 ## Code
 
 `vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `pdf.rs` PDF files, `editor.rs` text editing and painting,
 `workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots. The tour above is filmed the same way, see `assets/demo/make.py`.
 
+## License
+
+Copyright (c) 2026 Nasri Anis. Rubsidian is free software under the [GNU General Public License, version 3](LICENSE):
+you may use, change and share it, and if you distribute a changed version, you have to share its source under the same
+license. It comes without any warranty.
+
 The logo is drawn for Rubsidian. Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
 Math is laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) with the KaTeX fonts (OFL).
 PDF files are read by [PDFium](https://pdfium.googlesource.com/pdfium/) (Apache 2.0 and BSD), built by
 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries).
-Licenses sit next to the files in `assets/` and `vendor/pdfium/`.
+Their licenses sit next to the files in `assets/` and `vendor/pdfium/`.

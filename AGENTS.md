@@ -16,6 +16,7 @@ building it further. When something here stops being true, fix it in the same ch
 - Works with existing Obsidian vaults, including Markdown-style image links.
 - Emphasis for the public: less memory, faster and simpler than Obsidian. Only claim what was measured.
 - Keep our own identity. Obsidian's logo, name and icon are its makers' trademarks: do not copy them.
+- The license is GPL-3.0 only, chosen by the owner. New dependencies and assets have to be compatible with it.
 - The owner commits, pushes and tags; give them the commands unless they ask you to do it.
 
 ## Commands
@@ -239,7 +240,6 @@ very large notes, memory with notes open.
 
 ## Ideas, none of them started
 
-- **License: the code has none yet**, so others may not legally reuse it. MIT was suggested; the owner decides.
 - A Windows installer with a Start menu entry and uninstaller, and a macOS `.dmg`, built by the workflow.
 - Backlinks from Markdown links; fixing image links when a note moves.
 - Showing table alignment and images in cells.

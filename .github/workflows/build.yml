@@ -53,6 +53,7 @@ jobs:
           dir="rubsidian-${{ matrix.name }}"
           mkdir "$dir"
           cp README.md "$dir/"
+          cp LICENSE "$dir/LICENSE.txt"
           cp assets/fonts/Inter-LICENSE "$dir/LICENSE-Inter.txt"
           cp assets/fonts/KaTeX-LICENSE "$dir/LICENSE-KaTeX-fonts.txt"
           cp assets/icons/LICENSE "$dir/LICENSE-Lucide.txt"
