@@ -41,6 +41,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+      - run: scripts/get-pdfium.sh
+        shell: bash
       - name: Package
         shell: bash
         run: |
@@ -50,21 +52,24 @@ jobs:
           cp assets/fonts/Inter-LICENSE "$dir/LICENSE-Inter.txt"
           cp assets/fonts/KaTeX-LICENSE "$dir/LICENSE-KaTeX-fonts.txt"
           cp assets/icons/LICENSE "$dir/LICENSE-Lucide.txt"
+          cp vendor/pdfium/LICENSE "$dir/LICENSE-PDFium.txt"
           if [ "$RUNNER_OS" = Windows ]; then
-            cp target/release/rubsidian.exe "$dir/"
+            cp target/release/rubsidian.exe vendor/pdfium/pdfium.dll "$dir/"
             7z a "$dir.zip" "$dir"
           else
             if [ "$RUNNER_OS" = macOS ]; then
               app="$dir/Rubsidian.app/Contents"
-              mkdir -p "$app/MacOS" "$app/Resources"
+              mkdir -p "$app/MacOS" "$app/Resources" "$app/Frameworks"
+              cp vendor/pdfium/libpdfium.dylib "$app/Frameworks/"
               cp target/release/rubsidian "$app/MacOS/"
               cp assets/logo/rubsidian.icns "$app/Resources/"
               version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
               sed "s/VERSION/$version/" assets/logo/Info.plist > "$app/Info.plist"
               plutil -lint "$app/Info.plist"
+              codesign --force --sign - "$app/Frameworks/libpdfium.dylib"
               codesign --force --sign - "$dir/Rubsidian.app"
             else
-              cp target/release/rubsidian rubsidian.desktop install-linux.sh assets/logo/rubsidian.png "$dir/"
+              cp target/release/rubsidian vendor/pdfium/libpdfium.so rubsidian.desktop install-linux.sh assets/logo/rubsidian.png "$dir/"
             fi
             tar czf "$dir.tar.gz" "$dir"
           fi

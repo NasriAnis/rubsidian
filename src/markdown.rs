@@ -73,8 +73,8 @@ pub enum Target {
     Note(String),
     Url(String),
     Tag(String),
-    /// A picture shown in the note, by its full path.
-    Picture(PathBuf),
+    /// A file of the vault, by its full path.
+    File(PathBuf),
 }
 
 #[derive(Debug)]

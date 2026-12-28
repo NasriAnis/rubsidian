@@ -1,0 +1,220 @@
+# Rubsidian: guide for whoever works on it next
+
+A native Markdown vault editor in Rust on gpui. It has Obsidian's layout and workflow, with its own name,
+colors, icon and wording. Repo: https://github.com/NasriAnis/rubsidian
+
+State on 2026-12-28: version 0.1.1, tags `v0.1.0` and `v0.1.1`. `README.md` is for users; this file is for
+building it further. When something here stops being true, fix it in the same change.
+
+## What the owner asked for
+
+- Obsidian's UI and base features, all in Rust with gpui. "Dont add a lot of features, make it look good."
+- Editing must feel solid: an early version where tables and other text were hard to edit was called
+  "really bad and impossible to do". Nothing may jump or reflow under the mouse, and notes must stay
+  readable and centered whatever the sidebars do.
+- Things that can be configured go in the settings window; more will be added to it over time.
+- Works with existing Obsidian vaults, including Markdown-style image links.
+- Emphasis for the public: less memory, faster and simpler than Obsidian. Only claim what was measured.
+- Keep our own identity. Obsidian's logo, name and icon are its makers' trademarks: do not copy them.
+- The owner commits, pushes and tags; give them the commands unless they ask you to do it.
+
+## Commands
+
+    cargo run --release -- sample-vault         # run on the sample notes; without a folder, reopens the last vault
+    cargo test                                  # everything: 19 unit tests and 25 UI tests
+    cargo test --lib                            # unit tests only, what GitHub runs
+    mkdir -p /tmp/s && SHOTS=/tmp/s cargo test  # also saves screenshots: look at them after UI changes
+    NOTES=<dir> SHOTS=<dir> cargo test --test ui renders_given_notes   # screenshots of your own notes
+    scripts/get-pdfium.sh                       # once: fetches PDFium into vendor/, for opening PDF files
+    cargo build --release && ./install-linux.sh # install for the current user
+    python3 assets/logo/draw.py                 # redraw the logo and export every icon format
+
+Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui films_the_demo`, then
+`python3 assets/demo/make.py /tmp/demo`.
+
+`SHOTS`, `NOTES` and `DEMO` folders must exist. The UI tests need a GPU, so GitHub does not run them: run them yourself.
+
+## Map
+
+| File | What it holds |
+| --- | --- |
+| `src/main.rs` | Start: settings file, folder argument, window options |
+| `src/workspace.rs` | The window: tabs, sidebars, tree, pickers, menus, settings window, saving. `Cmd` is every command, `KEYS` the shortcuts, `run` carries commands out |
+| `src/editor.rs` | Text editor entity: editing (`Op`), undo, mouse, clipboard, layout and painting |
+| `src/table.rs` | More `impl Editor`: everything about editing inside tables |
+| `src/markdown.rs` | Line parser: source line to displayed text, styles, links, images, formulas |
+| `src/math.rs` | LaTeX formulas through RaTeX, painted as SVG |
+| `src/pdf.rs` | PDF files: the thread PDFium runs on, and `PdfView`, the column of pages |
+| `src/vault.rs` | Files, links, search, backlinks, attachments, renames, trash. No UI |
+| `src/settings.rs` | `Settings` (stored) and `OPTIONS` (what the settings window shows) |
+| `src/theme.rs` | The "Oxide" colors, dark and light |
+| `src/ui.rs` | Small helpers: icons, tooltips, scrollbar, `bind` |
+| `src/assets.rs` | Embedded icons, fonts, logo |
+| `tests/ui.rs` | Drives the real window headlessly |
+| `build.rs` | Embeds the icon in the Windows program |
+
+## How it works
+
+### Vault and files
+
+- `Vault` is a snapshot of the folder with all note texts in memory. A background scan runs every 2 seconds
+  and reuses notes whose modified time is unchanged. There is no file watcher.
+- All paths in `Vault` and `Cmd` are relative to the vault root. Names starting with `.` are skipped.
+- `Workspace.generation` goes up on each of our own file changes, so a scan that raced with one is thrown
+  away. After changing files yourself, call `rescan`.
+- Text is saved 500 ms after typing stops, through a temporary file (`write_atomic`). Files with CRLF keep it;
+  the editor only sees `\n`.
+- **Never lose text.** If the file changed on disk meanwhile, the other version is kept as
+  `<name> (conflict).md`. If saving fails, the text stays and a message says so. Delete moves to `.trash`.
+  Creating, renaming and pasting never overwrite (`free_path`).
+- Renaming or moving a note rewrites the `[[wikilinks]]` to it (`relink`); for a picture or other file, `relink_files`
+  rewrites wikilinks and Markdown links.
+- From `.obsidian/app.json` we read, and never write, `useMarkdownLinks` and `attachmentFolderPath`.
+
+### Editor
+
+- `Editor` serves two modes: `Document` (notes) and `Field` (titles, search, settings, pickers).
+- Offsets are byte offsets in the source. `markdown::Line` maps between source and displayed text with
+  `to_source` / `to_shown`, because Markdown syntax is hidden unless the caret or selection touches it.
+- `contexts()` finds blocks (code, table, quote, math, front matter) for all lines; `parse()` then handles
+  one line. `Editor::layout` turns lines into cached `Row`s, each made of `Visual`s (wrapped screen lines).
+  The cache key covers everything that affects a row: if you add an input to `shape`, add it to the hash.
+- While the mouse button is down, `frozen` keeps the revealed syntax as it was, so text does not move
+  under the pointer. Clicks in the page margin go to the line beside them.
+- Links are told apart by `Links` callbacks (`exists`, `image`, `complete`), so the editor knows no vault.
+- Typed, pasted and deleted text goes through `Editor::input`, which protects tables. `replace` is the raw edit
+  with undo; use it only where the range cannot reach into a table's structure.
+
+### Tables
+
+- The grid always stays visible, also while editing. The caret rests only in cells, never on pipes or the
+  rule row (`snap`). The source shows only while the row under the header is being typed.
+- Tab and Enter move between cells and add rows. Selections that cover part of a table only clear cell
+  text; those running through a whole table remove it. Typed `|` is escaped, newlines become spaces.
+- Cells wrap, and `measure_table` / `share_width` share the page width between the columns.
+- `random_editing_never_breaks_a_table` does random edits. Keep it passing when you touch this.
+
+### Sidebars
+
+Chosen widths are in the settings; `Workspace.shown` is what fits, so the note stays readable in small windows.
+
+### Images
+
+- Supported: `![[name.png]]`, `![[name.png|300]]`, `![alt](path.png)` with percent-encoding.
+- Ctrl+V: the editor emits `Event::Attach`; `Workspace::attach` saves the file and inserts the link. Place,
+  name, format and link style come from the settings; by default from the vault's Obsidian settings, else
+  `Attachments`. Copied image files keep their name and format.
+
+- Pictures (`vault::PICTURES`) open in tabs of their own, drawn by `render_picture`. Such a tab still has an `Editor`,
+  empty and never shown. **It must never be saved**: that would overwrite the picture. `save`, `Cmd::Editor` and
+  `focus_active` check for this; use `is_note(path)` before touching a tab's text. `Cmd::OpenNote` opens both kinds.
+- On a picture in a note, a plain click places the caret when editing and opens it when reading; Ctrl+click opens a tab.
+
+### PDF files
+
+- PDFium is a C++ library loaded while running, from next to the program, `../lib/rubsidian`, `../Frameworks` or
+  `vendor/pdfium` (`library()` in `pdf.rs`). Without it everything else works. The owner chose it over the all-Rust
+  hayro because it can also read text. Its build number in `scripts/get-pdfium.sh` has to match the version the
+  `pdfium-render` crate is made for; the checksums there have to change with it.
+- PDFium can do one thing at a time, so one thread owns it and answers `Job`s. Never call it from elsewhere.
+- Pages are drawn in strips of 1024 pixels. `fetch` asks for one missing piece at a time, what is on screen first, and
+  drops strips that are far away. Hidden tabs keep none (`rest`).
+- Text is a list of `Glyph`s with places as fractions of the page, read for pages on screen only.
+- Tabs with a PDF are like those with a picture: their `Editor` is empty and must never be saved (`is_shown`).
+
+### Math
+
+`$inline$`, `$$block$$` on one or several lines, also in tables and headings. An inline formula is a run of
+invisible placeholder characters as wide as the formula (`Formula::placeholder`), with the SVG painted over it.
+
+### Settings
+
+Stored in `$XDG_CONFIG_HOME/rubsidian/state.json`, or `~/.config/rubsidian/state.json`, with the open tabs.
+To add one:
+
+1. Add a field to `Settings` and its default. Old files keep loading (`serde(default)`).
+2. Add an entry to `OPTIONS`: section, title, help, control (`Switch`, `Choice`, `Number`, `Folder`), and when it is shown.
+3. Use it. If open notes must react at once, do that in `apply_settings`.
+
+The window draws itself from `OPTIONS`. Changes arrive as `Cmd::Set(index, value)`.
+
+To add a command: a `Cmd` variant, its case in `run`, and if wanted an entry in the palette list and in `KEYS`.
+
+## Look
+
+- Dark: background `#1d1a18`, accent copper `#e0784a`. Light: `#fffdfa` and `#b9502a`. Take colors from
+  `Theme`, never write them in views. Interface font "Rubsidian Sans" (Inter, renamed); monospace is picked
+  from the installed ones.
+- Icons are Lucide SVGs in `assets/icons`; a new one must also be listed in `src/assets.rs`.
+- The logo is an original faceted gold stone. Edit `assets/logo/draw.py`, not the exported files.
+- Interface text is short and plain, in our own words rather than Obsidian's.
+
+## gpui notes
+
+- gpui and gpui_platform 0.3.0 from crates.io. The API differs from Zed's main branch and from most examples:
+  read the source in `~/.cargo/registry/src/*/gpui-0.3.0`.
+- gpui exports its own `test` macro. In `tests/ui.rs`, `use std::prelude::v1::test` keeps `#[test]` normal.
+- Write shortcuts as `secondary-…` (Ctrl, or Cmd on macOS) and bind them with `ui::bind`.
+- Dependencies are optimized in dev builds (`Cargo.toml`), since gpui is slow otherwise.
+- `embed-fonts` in `ratex-svg` is needed: formulas must not depend on installed fonts.
+
+## Tests
+
+`Ui` in `tests/ui.rs` opens the real `Workspace` on a temporary copy of `sample-vault`:
+`ui.run(Cmd::…)`, `ui.keys("ctrl-o down enter")`, `ui.type_text("…")`, `ui.click(x, y, button)`,
+`ui.wait(ms)` to pass time (600 for saving, 2100 for a scan), `ui.read("Note.md")`, `ui.shot("name")`.
+Add a test for each behavior you add or fix. Never test on someone's real vault.
+
+## Releases
+
+`.github/workflows/build.yml` runs on every push to `main`, on pull requests and on tags. It runs the unit
+tests and builds Linux x86_64, macOS arm64 and Windows x86_64. **Pushing a tag `v*` also publishes a GitHub
+release with the three downloads.** To release:
+
+1. Change `version` in `Cargo.toml`, run `cargo check` (updates `Cargo.lock`; the build uses `--locked`), commit, push.
+2. When that build is green: `git tag -a v0.1.2 -m "Rubsidian 0.1.2" && git push origin v0.1.2`.
+
+What is in the downloads: Linux has the program, icon, menu entry and `install-linux.sh`; macOS has
+`Rubsidian.app` (ad-hoc signed); Windows has the `.exe`. On Wayland the taskbar icon comes from the installed
+`rubsidian.desktop`, found through the app id `rubsidian`; keep those names the same.
+
+## Measurements
+
+Release build against Obsidian 1.16.2 on the same generated vault of 1,000 notes, no note open, no plugins,
+Wayland, Core i7-1355U:
+
+| | Rubsidian | Obsidian |
+| --- | --- | --- |
+| Memory (PSS of all processes, 16 s after start, without graphics memory) | 58 to 59 MB | 411 to 412 MB |
+| First frame, four warm starts | 0.20, 0.20, 0.21, 0.25 s | 0.48, 0.47, 1.26, 0.45 s |
+| Processes | 1 | 7 |
+
+How: both ran in a separate `kwin_wayland --virtual` session with a temporary home. Memory is the sum of `Pss`
+in `/proc/<pid>/smaps_rollup` over the process tree. The first frame is the first `wl_surface.attach` in the
+`WAYLAND_DEBUG=client` output. Start Obsidian with `--password-store=basic` and use a session bus without
+service activation, or it opens a KDE Wallet password prompt on the real desktop. Not measured: typing speed,
+very large notes, memory with notes open.
+
+## Known limits
+
+- Images from the web, SVG and AVIF, and images in table cells, show as links.
+- Table alignment (`:---:`) is kept in the file but not shown.
+- Backlinks of notes only count `[[wikilinks]]`, not `[text](note.md)` links. Those of pictures and PDFs count both.
+- PDFs: no search inside, clickable links, outline, password entry or embedding in notes. A file that changes on
+  disk shows its new content when its tab is opened again. PDFium runs in our process: a file that crashes it takes
+  the app along.
+- The picture view fits the window; it has no zoom.
+- Moving a note to another folder does not adjust the relative Markdown image links inside it.
+- `\color` in formulas is ignored.
+- No plugins, sync, canvas, graph or mobile version.
+- Developed on Linux only. The macOS and Windows builds compile on GitHub, but nobody has reported running
+  them. Real Ctrl+V from other programs is only covered by simulated clipboard tests.
+- The programs are not signed with a paid certificate, so Windows and macOS warn at first start.
+
+## Ideas, none of them started
+
+- **License: the code has none yet**, so others may not legally reuse it. MIT was suggested; the owner decides.
+- A Windows installer with a Start menu entry and uninstaller, and a macOS `.dmg`, built by the workflow.
+- Backlinks from Markdown links; fixing image links when a note moves.
+- Showing table alignment and images in cells.
+- More settings, as the owner names them.

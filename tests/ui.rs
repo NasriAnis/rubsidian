@@ -647,6 +647,154 @@ fn pictures_open_and_stay_untouched() {
     assert_ne!(title(&mut ui), at("Pics/My graph.png"));
 }
 
+/// A PDF with a line of text for each entry, one page each.
+fn pdf(pages: &[String]) -> Vec<u8> {
+    let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        format!("<</Type/Pages/Count {}/Kids[{kids}]>>", pages.len()),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_string(),
+    ];
+    for (i, text) in pages.iter().enumerate() {
+        let stream = format!("BT /F 24 Tf 72 700 Td ({text}) Tj 0 -40 Td (second line) Tj ET 1 0 0 rg 72 100 200 100 re f");
+        objects.push(format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F 3 0 R>>>>/Contents {} 0 R>>",
+            5 + 2 * i
+        ));
+        objects.push(format!("<</Length {}>>stream\n{stream}\nendstream", stream.len()));
+    }
+    let (mut out, mut places) = (String::from("%PDF-1.4\n"), vec![]);
+    for (i, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out += &format!("{} 0 obj{object}endobj\n", i + 1);
+    }
+    let start = out.len();
+    out += &format!("xref\n0 {}\n0000000000 65535 f \n", places.len() + 1);
+    places.iter().for_each(|at| out += &format!("{at:010} 00000 n \n"));
+    out += &format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF", places.len() + 1);
+    out.into_bytes()
+}
+
+impl Ui {
+    /// Lets the PDF in front finish drawing; it works on a thread of its own.
+    fn drawn(&mut self) {
+        for _ in 0..1000 {
+            self.settle();
+            if self.cx.update(|cx| self.workspace.read(cx).open_pdf().unwrap().read(cx).settled()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the PDF never finished");
+    }
+
+    fn page(&mut self) -> (usize, usize) {
+        self.cx.update(|cx| {
+            let pdf = self.workspace.read(cx).open_pdf().unwrap().read(cx);
+            (pdf.current_page() + 1, pdf.page_count())
+        })
+    }
+
+    fn copied(&mut self) -> String {
+        std::thread::sleep(Duration::from_millis(200));
+        self.settle();
+        self.cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).unwrap_or_default()
+    }
+}
+
+#[test]
+fn pdfs_open_scroll_and_copy() {
+    let library = ["libpdfium.so", "libpdfium.dylib", "pdfium.dll"]
+        .iter()
+        .any(|name| Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium").join(name).exists());
+    if !library {
+        eprintln!("skipped: run scripts/get-pdfium.sh first");
+        return;
+    }
+    let mut ui = Ui::new(false, true);
+    let dir = ui.dir.path().to_path_buf();
+    let pages: Vec<_> = (1..=300).map(|n| format!("This is page {n}")).collect();
+    let bytes = pdf(&pages);
+    fs::write(dir.join("Paper.pdf"), &bytes).unwrap();
+    fs::write(dir.join("Broken.pdf"), "not a pdf").unwrap();
+    fs::write(dir.join("T.md"), "[[Paper.pdf#page=7]] and [x](Paper.pdf) and ![[Paper.pdf]]\n").unwrap();
+    ui.wait(2100);
+    ui.run(Cmd::OpenNote("Paper.pdf".into()));
+    ui.drawn();
+    assert_eq!(ui.page(), (1, 300));
+    ui.shot("dark-pdf");
+    let shot = ui.cx.capture_screenshot(ui.window).unwrap();
+    let red = shot.pixels().filter(|pixel| pixel.0 == [255, 0, 0, 255]).count();
+    assert!(red > 1000, "the red box should be red: {red}");
+
+    // Typing does nothing to the file.
+    ui.type_text("abc");
+    ui.run(Cmd::Editor(Op::InsertTable));
+    ui.wait(600);
+    assert_eq!(fs::read(dir.join("Paper.pdf")).unwrap(), bytes);
+
+    // Double-click takes a word, dragging a stretch, and Ctrl+A everything.
+    ui.keys("home");
+    ui.drawn();
+    let (x, y) = (44. + 270. + 24. + 0.16 * 648., 80. + 14. + 0.162 * 648. * 842. / 595.);
+    let mouse = |ui: &mut Ui, x: f32, y: f32, kind: usize, click_count: usize| {
+        let (position, button) = (point(px(x), px(y)), MouseButton::Left);
+        let event = match kind {
+            0 => PlatformInput::MouseDown(MouseDownEvent { button, position, click_count, ..Default::default() }),
+            1 => PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), ..Default::default() }),
+            _ => PlatformInput::MouseUp(MouseUpEvent { button, position, click_count, ..Default::default() }),
+        };
+        ui.cx.update_window(ui.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+        ui.settle();
+    };
+    mouse(&mut ui, x, y, 0, 2);
+    mouse(&mut ui, x, y, 2, 2);
+    ui.shot("dark-pdf-word");
+    ui.keys("ctrl-c");
+    assert_eq!(ui.copied(), "This");
+    mouse(&mut ui, x - 60., y, 0, 1);
+    mouse(&mut ui, x + 400., y + 45., 1, 1);
+    mouse(&mut ui, x + 400., y + 45., 2, 1);
+    ui.shot("dark-pdf-selected");
+    ui.keys("ctrl-c");
+    assert_eq!(ui.copied(), "This is page 1\nsecond line");
+    ui.keys("ctrl-a ctrl-c");
+    let all = ui.copied();
+    assert!(all.starts_with("This is page 1\n") && all.contains("page 300\n"), "{}", all.len());
+
+    // Zooming stays on the page, scrolling and links reach others.
+    ui.keys("end");
+    ui.drawn();
+    assert_eq!(ui.page().0, 300);
+    ui.keys("ctrl-= ctrl-= ctrl-=");
+    ui.drawn();
+    assert_eq!(ui.page().0, 300);
+    ui.shot("dark-pdf-zoomed");
+    ui.keys("ctrl-0");
+    ui.run(note("T.md"));
+    ui.shot("dark-pdf-note");
+    ui.click(400., 172., MouseButton::Left);
+    ui.run(Cmd::ToggleReading);
+    ui.click(400., 172., MouseButton::Left);
+    ui.drawn();
+    assert_eq!(ui.page(), (7, 300));
+    ui.shot("dark-pdf-link");
+
+    // One PDF after another in the same tab.
+    fs::write(dir.join("Two.pdf"), pdf(&pages[..2])).unwrap();
+    ui.wait(2100);
+    ui.run(Cmd::OpenNote("Two.pdf".into()));
+    ui.drawn();
+    assert_eq!(ui.page(), (1, 2));
+    assert!(ui.cx.update(|cx| ui.workspace.read(cx).open_pdf().unwrap().read(cx).scale()).is_some());
+    ui.run(Cmd::OpenNote("Broken.pdf".into()));
+    ui.drawn();
+    assert_eq!(ui.page().1, 0);
+    ui.shot("dark-pdf-broken");
+    ui.run(Cmd::DeleteCurrent);
+    ui.run(Cmd::CloseTab);
+}
+
 fn option(title: &str) -> usize {
     rubsidian::settings::OPTIONS.iter().position(|o| o.title == title).unwrap()
 }
@@ -878,6 +1026,9 @@ fn renders_given_notes() {
             ui.run(Cmd::OpenNote(Path::new("Given").join(name)));
             ui.run(Cmd::ToggleReading);
             for page in 0..2 {
+                if name.to_string_lossy().ends_with(".pdf") {
+                    ui.drawn();
+                }
                 ui.shot(&format!("given-{layout}-{}-{page}", name.to_string_lossy()));
                 ui.keys("pagedown");
             }

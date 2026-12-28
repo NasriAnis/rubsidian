@@ -2,6 +2,7 @@ pub mod assets;
 pub mod editor;
 pub mod markdown;
 pub mod math;
+pub mod pdf;
 pub mod settings;
 mod table;
 pub mod theme;

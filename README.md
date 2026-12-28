@@ -12,6 +12,9 @@ the look, icon and name are its own.
     cargo run --release                 # reopens the last vault
     cargo run --release -- ~/my-vault   # opens a folder
 
+PDF files need the PDFium library, which the downloads include. When building yourself, run
+`scripts/get-pdfium.sh` once.
+
 On Linux, `./install-linux.sh` adds the program, its icon and a menu entry for your user.
 
 ## Light, fast, simple
@@ -45,6 +48,7 @@ of four warm starts, until the first frame. Your numbers will differ.</sub>
 - Tables edited in place: Tab and Enter move between cells and add rows, right-click adds or deletes rows and columns
 - Images from `![[wikilinks]]` and `![Markdown](links.png)`; Ctrl+V pastes them, saved where the vault's Obsidian settings say, or in `Attachments`
 - Pictures open in tabs from the file tree, Ctrl+O, or a note (click when reading, Ctrl+click when editing); renaming one updates the notes that show it
+- PDF files open in tabs too: scroll, zoom with Ctrl+wheel or Ctrl+Plus and Minus, select and copy text. `[[paper.pdf#page=3]]` opens a page
 - Settings with Ctrl+, for the theme, default view, text size, daily notes and how images are saved
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
@@ -64,10 +68,12 @@ If a note changes on disk while you edit it, the other version is kept as `<name
 
 ## Code
 
-`vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `editor.rs` text editing and painting,
+`vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `pdf.rs` PDF files, `editor.rs` text editing and painting,
 `workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots. The tour above is filmed the same way, see `assets/demo/make.py`.
 
 The logo is drawn for Rubsidian. Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
 Math is laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) with the KaTeX fonts (OFL).
-Licenses sit next to the files in `assets/`.
+PDF files are read by [PDFium](https://pdfium.googlesource.com/pdfium/) (Apache 2.0 and BSD), built by
+[pdfium-binaries](https://github.com/bblanchon/pdfium-binaries).
+Licenses sit next to the files in `assets/` and `vendor/pdfium/`.

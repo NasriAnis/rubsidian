@@ -5,7 +5,8 @@ pub use crate::settings::Settings;
 use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, OPTIONS, OpenIn, valid_folder};
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
-use crate::vault::{self, Mention, Note, Vault, is_note, is_picture, label, stem};
+use crate::pdf::{self, PdfView};
+use crate::vault::{self, Mention, Note, Vault, is_note, is_pdf, is_picture, is_shown, label, stem};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,8 @@ pub enum Cmd {
     ToggleLeft,
     ToggleRight,
     ToggleReading,
+    /// Something for the open PDF to do.
+    Pdf(pdf::Op),
     ToggleTheme,
     ToggleImageLinks,
     DailyNote,
@@ -126,6 +129,8 @@ struct Tab {
     forward: Vec<PathBuf>,
     title: Entity<Editor>,
     body: Entity<Editor>,
+    /// Set when the tab shows a PDF.
+    pdf: Option<Entity<PdfView>>,
     /// What we last read from or wrote to disk, with `\n` line ends.
     saved: String,
     crlf: bool,
@@ -394,7 +399,7 @@ impl Workspace {
     fn rebuild_tree(&mut self) {
         let vault = self.vault();
         let mut children: HashMap<&Path, Vec<(&PathBuf, bool)>> = HashMap::new();
-        for (path, folder) in vault.folders.iter().map(|p| (p, true)).chain(vault.notes.keys().chain(vault.pictures()).map(|p| (p, false))) {
+        for (path, folder) in vault.folders.iter().map(|p| (p, true)).chain(vault.notes.keys().chain(vault.shown_files()).map(|p| (p, false))) {
             children.entry(path.parent().unwrap_or(Path::new(""))).or_default().push((path, folder));
         }
         for list in children.values_mut() {
@@ -458,7 +463,12 @@ impl Workspace {
 
     // ---- tabs and files ---------------------------------------------------
 
-    /// The note or picture in front.
+    /// The PDF in front.
+    pub fn open_pdf(&self) -> Option<&Entity<PdfView>> {
+        self.tabs.get(self.active)?.pdf.as_ref()
+    }
+
+    /// The note, picture or PDF in front.
     pub fn open_file(&self) -> Option<PathBuf> {
         self.current_path()
     }
@@ -474,8 +484,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
         let mut raw = String::new();
-        // A picture's tab has an empty text that is never shown or saved.
-        if let Some(path) = path.as_ref().filter(|path| !is_picture(path)) {
+        // The tab of a picture or PDF has an empty text that is never shown or saved.
+        if let Some(path) = path.as_ref().filter(|path| !is_shown(path)) {
             match std::fs::read(self.vault().root.join(path)).map(String::from_utf8) {
                 Ok(Ok(text)) => raw = text,
                 Ok(Err(_)) => {
@@ -503,7 +513,10 @@ impl Workspace {
         let place = Rc::new(RefCell::new(path.clone().unwrap_or_default()));
         let (here, also_here) = (place.clone(), place.clone());
         let links = Links {
-            exists: Box::new(move |name| exists.borrow().resolve_from(&here.borrow(), name).is_some()),
+            exists: Box::new(move |name| {
+                let (vault, here) = (exists.borrow(), here.borrow());
+                vault.resolve_from(&here, name).is_some() || vault.split_address(&here, name).is_some()
+            }),
             image: Box::new(move |name| image.borrow().resolve_file(&also_here.borrow(), name)),
             complete: Box::new(move |query| {
                 let vault = complete.borrow();
@@ -523,7 +536,11 @@ impl Workspace {
             body.zoom = zoom;
             body
         });
-        let subscriptions = vec![
+        let pdf = path.as_ref().filter(|path| is_pdf(path)).map(|path| {
+            let file = self.vault().root.join(path);
+            cx.new(|cx| PdfView::new(file, cx))
+        });
+        let mut subscriptions = vec![
             cx.subscribe_in(&title, window, move |this, _, event, window, cx| match event {
                 Event::Submit | Event::Next => {
                     this.commit_title(id, window, cx);
@@ -551,6 +568,8 @@ impl Workspace {
                 _ => {}
             }),
         ];
+        // The page number is shown outside of the view.
+        subscriptions.extend(pdf.as_ref().map(|pdf| cx.observe(pdf, |_, _, cx| cx.notify())));
         Some(Tab {
             id,
             path,
@@ -559,6 +578,7 @@ impl Workspace {
             forward: vec![],
             title,
             body,
+            pdf,
             saved: text,
             crlf,
             dirty: false,
@@ -621,6 +641,11 @@ impl Workspace {
             self.save(self.active, cx);
         }
         self.active = index;
+        for (_, tab) in self.tabs.iter().enumerate().filter(|(i, _)| *i != index) {
+            if let Some(pdf) = &tab.pdf {
+                pdf.update(cx, |pdf, cx| pdf.rest(cx));
+            }
+        }
         self.active_changed(window, cx);
     }
 
@@ -647,7 +672,10 @@ impl Workspace {
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.get(self.active).filter(|t| t.path.as_deref().is_some_and(is_note)) {
             Some(tab) => window.focus(&tab.body.read(cx).focus.clone(), cx),
-            None => window.focus(&self.focus, cx),
+            None => match self.open_pdf() {
+                Some(pdf) => window.focus(&pdf.read(cx).focus.clone(), cx),
+                None => window.focus(&self.focus, cx),
+            },
         }
         cx.notify();
     }
@@ -675,7 +703,7 @@ impl Workspace {
                 self.search.update(cx, |search, cx| search.set_text(&tag, cx));
                 self.refresh_search(cx);
             }
-            Target::Picture(file) => {
+            Target::File(file) => {
                 if let Ok(path) = file.strip_prefix(&self.vault().root) {
                     self.open(path, new_tab, window, cx);
                 }
@@ -685,10 +713,15 @@ impl Workspace {
                 let from = self.current_path().unwrap_or_default();
                 let path = if note.is_empty() { Some(from.clone()) } else { self.vault().resolve_from(&from, note) };
                 if path.is_none()
-                    && let Some(file) = self.vault().resolve_file(&from, &name)
+                    && let Some((file, address)) = self.vault().split_address(&from, &name)
                 {
-                    if is_picture(&file) {
-                        return self.follow(Target::Picture(file), new_tab, window, cx);
+                    if is_shown(&file) {
+                        self.follow(Target::File(file), new_tab, window, cx);
+                        let page = name[address.len()..].strip_prefix("#page=").and_then(|page| page.parse::<usize>().ok());
+                        if let (Some(page), Some(pdf)) = (page, self.open_pdf().cloned()) {
+                            pdf.update(cx, |pdf, cx| pdf.go_to(page.saturating_sub(1), cx));
+                        }
+                        return;
                     }
                     return cx.open_with_system(&file);
                 }
@@ -826,7 +859,7 @@ impl Workspace {
     fn save(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let vault = self.vault();
         let tab = &mut self.tabs[index];
-        let Some(path) = tab.path.clone().filter(|path| tab.dirty && !is_picture(path)) else { return true };
+        let Some(path) = tab.path.clone().filter(|path| tab.dirty && !is_shown(path)) else { return true };
         let full = vault.root.join(&path);
         let text = tab.body.read(cx).text().to_string();
         let mut conflict = None;
@@ -871,7 +904,7 @@ impl Workspace {
         let vault = self.vault();
         let mut gone = false;
         for tab in self.tabs.iter_mut().filter(|t| !t.dirty) {
-            let Some(path) = tab.path.as_ref().filter(|path| !is_picture(path) || !vault.can_open(path)) else { continue };
+            let Some(path) = tab.path.as_ref().filter(|path| !is_shown(path) || !vault.can_open(path)) else { continue };
             match vault.notes.get(path) {
                 Some(note) => {
                     let text = note.text.replace("\r\n", "\n");
@@ -934,7 +967,7 @@ impl Workspace {
         self.relocate(path, &to, window, cx);
     }
 
-    /// Moves a note, picture or folder and keeps links and open tabs pointing at it.
+    /// Moves a file or folder and keeps links and open tabs pointing at it.
     fn relocate(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.save_all(cx);
         if from == to || to.starts_with(from) || self.tabs.iter().any(|t| t.dirty) {
@@ -1128,11 +1161,16 @@ impl Workspace {
             Cmd::ToggleLeft => self.left = self.left.is_none().then_some(self.last_left),
             Cmd::ToggleRight => self.right = self.right.is_none().then_some(self.last_right),
             Cmd::ToggleReading => {
-                if let Some(tab) = self.tabs.get(self.active).filter(|t| !t.path.as_deref().is_some_and(is_picture)) {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| !t.path.as_deref().is_some_and(is_shown)) {
                     tab.body.update(cx, |body, cx| {
                         body.reading = !body.reading;
                         cx.notify();
                     });
+                }
+            }
+            Cmd::Pdf(op) => {
+                if let Some(pdf) = self.open_pdf().cloned() {
+                    pdf.update(cx, |pdf, cx| pdf.perform(op, cx));
                 }
             }
             Cmd::ToggleTheme => {
@@ -1180,8 +1218,9 @@ impl Workspace {
             }
             Cmd::CopyLink(path) => {
                 let vault = self.vault();
-                let link = match is_picture(&path) {
-                    true => vault.image_link(Path::new(""), &path, true),
+                let link = match is_shown(&path) {
+                    // A PDF is linked rather than embedded.
+                    true => vault.image_link(Path::new(""), &path, true).split_off(is_pdf(&path) as usize),
                     false => format!("[[{}]]", vault.link_text(&path)),
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
@@ -1292,13 +1331,13 @@ impl Workspace {
         let query = picker.query.read(cx).text().trim().to_string();
         let mut found: Vec<(i32, PickItem)> = Vec::new();
         if picker.files {
-            for path in vault.notes.keys().chain(vault.pictures()) {
+            for path in vault.notes.keys().chain(vault.shown_files()) {
                 let label = label(path);
                 let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 let score = vault::fuzzy(&query, &label)
                     .or_else(|| Some(vault::fuzzy(&query, &path.to_string_lossy())? - 500));
-                // Pictures give way to notes that fit as well.
-                let score = score.map(|score| if is_picture(path) { score - 300 } else { score });
+                // Other files give way to notes that fit as well.
+                let score = score.map(|score| if is_shown(path) { score - 300 } else { score });
                 if let Some(score) = score {
                     found.push((score, PickItem { label, detail: folder, cmd: Cmd::OpenNote(path.clone()) }));
                 }
@@ -1374,7 +1413,7 @@ impl Workspace {
             ("pencil", "Rename", Cmd::Rename(path.clone())),
             ("trash", "Delete", Cmd::Delete(path.clone())),
         ];
-        if is_picture(&path) {
+        if is_shown(&path) {
             items.insert(1, ("folder-open", "Open in another app", Cmd::OpenOutside(path)));
         }
         items
@@ -1614,7 +1653,12 @@ impl Workspace {
         let (folder, depth) = (*folder, *depth);
         let current = !folder && self.current_path().as_ref() == Some(path);
         let open = folder && self.expanded.contains(path);
-        let picture = !folder && is_picture(path);
+        let mark = match () {
+            _ if folder => None,
+            _ if is_picture(path) => Some("image"),
+            _ if is_pdf(path) => Some("file"),
+            _ => None,
+        };
         let name = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { label(path) };
         let renaming = self.renaming.as_ref().filter(|r| r.path == *path).map(|r| r.input.clone());
         let shown = match &renaming {
@@ -1652,7 +1696,7 @@ impl Workspace {
             }))
             .child(div().w(px(20.)).flex_none().flex().justify_center().when(folder, |d| {
                 d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., theme.faint))
-            }).when(picture, |d| d.child(icon("image", 13., theme.faint))))
+            }).children(mark.map(|mark| icon(mark, 13., theme.faint))))
             .child(shown)
             .when(renaming.is_none(), |d| {
                 d.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1772,7 +1816,11 @@ impl Workspace {
             }
         };
         let count = self.backlinks.len();
-        let what = if self.current_path().is_some_and(|path| is_picture(&path)) { "picture" } else { "note" };
+        let what = match self.current_path() {
+            Some(path) if is_picture(&path) => "picture",
+            Some(path) if is_pdf(&path) => "PDF",
+            _ => "note",
+        };
         let title = match pane {
             RightPane::Backlinks if count == 1 => format!("1 link to this {what}"),
             RightPane::Backlinks => format!("{count} links to this {what}"),
@@ -1959,7 +2007,7 @@ impl Workspace {
     }
 
     /// The line above a note or picture: where it is and what can be done with it.
-    fn render_header(&self, tab: &Tab, path: &Path, view: Option<Stateful<Div>>, menu: MenuItems, cx: &Context<Self>) -> Div {
+    fn render_header(&self, tab: &Tab, path: &Path, view: Vec<Stateful<Div>>, menu: MenuItems, cx: &Context<Self>) -> Div {
         let theme = Theme::get(cx);
         let nav = |name, label, cmd, usable: bool| self.button(name, label, false, cmd, cx).when(!usable, |d| d.opacity(0.4));
         let folder = path.parent().map(|p| p.to_string_lossy().replace('/', " / ")).filter(|p| !p.is_empty());
@@ -2013,6 +2061,29 @@ impl Workspace {
             .children(facts)
     }
 
+    fn render_pdf(&self, tab: &Tab, path: &Path, view: &Entity<PdfView>, cx: &Context<Self>) -> Div {
+        let pdf = view.read(cx);
+        let links = self.backlinks.len();
+        let mut facts = vec![format!("{links} backlink{}", if links == 1 { "" } else { "s" })];
+        if let Some(scale) = pdf.scale() {
+            facts.push(format!("{:.0}%", scale * 100.));
+            facts.push(format!("Page {} of {}", pdf.current_page() + 1, pdf.page_count()));
+        }
+        let tools = vec![
+            self.button("minus", "Zoom out", false, Cmd::Pdf(pdf::Op::ZoomOut), cx),
+            self.button("plus", "Zoom in", false, Cmd::Pdf(pdf::Op::ZoomIn), cx),
+        ];
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.render_header(tab, path, tools, Self::note_menu(path), cx))
+            .child(div().flex_1().min_h_0().child(view.clone()))
+            .child(Self::render_status(facts, Theme::get(cx)))
+    }
+
     fn render_picture(&self, tab: &Tab, path: &Path, cx: &Context<Self>) -> Div {
         let theme = Theme::get(cx);
         let faint = theme.faint;
@@ -2032,7 +2103,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.render_header(tab, path, None, Self::note_menu(path), cx))
+            .child(self.render_header(tab, path, vec![], Self::note_menu(path), cx))
             .child(
                 div().flex_1().min_h_0().px(px(24.)).pt(px(8.)).pb(px(40.)).child(
                     // Shrunk to fit, never blown up.
@@ -2078,7 +2149,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.render_header(tab, path, Some(view), menu, cx))
+            .child(self.render_header(tab, path, vec![view], menu, cx))
             .child(
                 div()
                     .relative()
@@ -2582,8 +2653,12 @@ impl Render for Workspace {
         let content = match self.tabs.get(self.active) {
             Some(tab) if tab.path.is_some() => {
                 let path = tab.path.as_deref().unwrap();
-                if is_picture(path) { self.render_picture(tab, path, cx) } else { self.render_note(tab, path, cx) }
-                    .into_any_element()
+                match &tab.pdf {
+                    Some(pdf) => self.render_pdf(tab, path, pdf, cx),
+                    None if is_picture(path) => self.render_picture(tab, path, cx),
+                    None => self.render_note(tab, path, cx),
+                }
+                .into_any_element()
             }
             _ => self.render_blank(cx).into_any_element(),
         };
@@ -2650,5 +2725,6 @@ impl Render for Workspace {
 pub fn init(cx: &mut App) {
     cx.text_system().add_fonts(crate::assets::fonts()).expect("bundled fonts load");
     crate::editor::bind_keys(cx);
+    crate::pdf::bind_keys(cx);
     bind_keys(cx);
 }

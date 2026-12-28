@@ -46,6 +46,15 @@ pub fn is_picture(path: &Path) -> bool {
     PICTURES.contains(&ext.as_str())
 }
 
+pub fn is_pdf(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Whether `path` is a file other than a note that has a view of its own.
+pub fn is_shown(path: &Path) -> bool {
+    is_picture(path) || is_pdf(path)
+}
+
 /// What a file is called on screen. Notes go without their `.md`.
 pub fn label(path: &Path) -> String {
     if is_note(path) { stem(path) } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
@@ -184,14 +193,24 @@ impl Vault {
         relative.and_then(|path| self.resolve(&link_path(&path))).or_else(|| self.resolve(target)).or_else(|| self.resolve(name))
     }
 
-    /// The pictures in the vault.
-    pub fn pictures(&self) -> impl Iterator<Item = &PathBuf> {
-        self.files.iter().filter(|path| is_picture(path))
+    /// The pictures and PDFs in the vault.
+    pub fn shown_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().filter(|path| is_shown(path))
     }
 
-    /// Whether `path` is a note or picture that is there to open.
+    /// Whether `path` is a note, picture or PDF that is there to open.
     pub fn can_open(&self, path: &Path) -> bool {
-        self.notes.contains_key(path) || is_picture(path) && self.has_file(path)
+        self.notes.contains_key(path) || is_shown(path) && self.has_file(path)
+    }
+
+    /// The file an address in `from` points to, and what of the address names it: `a.pdf#page=2`
+    /// is about `a.pdf`, unless a file is really called that.
+    pub fn split_address<'a>(&self, from: &Path, address: &'a str) -> Option<(PathBuf, &'a str)> {
+        let whole = self.resolve_file(from, address).map(|file| (file, address));
+        whole.or_else(|| {
+            let name = address.split_once('#')?.0;
+            Some((self.resolve_file(from, name)?, name))
+        })
     }
 
     fn has_file(&self, path: &Path) -> bool {
@@ -263,8 +282,8 @@ impl Vault {
                     let address = &note.text[link.address];
                     // Looking a file up takes longer than ruling it out by its name.
                     if !address.contains("://")
-                        && decode(address).to_lowercase().ends_with(&name)
-                        && self.resolve_file(path, address).as_ref() == Some(&full)
+                        && decode(address).to_lowercase().contains(&name)
+                        && self.split_address(path, address).is_some_and(|(file, _)| file == full)
                     {
                         found.push(mention(path, &note.text, link.link));
                     }
@@ -405,7 +424,7 @@ impl Vault {
                 if !old.contains('.') || old.contains("://") || self.resolve_from(path, old).is_some() {
                     continue;
                 }
-                let Some(full) = self.resolve_file(path, old) else { continue };
+                let Some((full, old)) = self.split_address(path, old) else { continue };
                 let file = full.strip_prefix(&self.root).unwrap_or(&full);
                 let to = moved(file);
                 if to == file {
@@ -420,7 +439,7 @@ impl Vault {
                 if old != new && (link.wikilink || decode(old) != decode(&new)) {
                     out.push_str(&note.text[copied..link.address.start]);
                     out.push_str(&new);
-                    copied = link.address.end;
+                    copied = link.address.start + old.len();
                 }
             }
             if copied > 0 {
@@ -598,7 +617,12 @@ mod tests {
             ("Pics/b.md", "![](old.png) ![[Pics/old.png]] `v1.0` [[a]]"),
             ("Pics/old.png", ""),
             ("Pics/other.png", ""),
+            ("Pics/a.pdf", ""),
+            ("n.md", "[p](Pics/a.pdf#page=2) [[a.pdf#page=3|x]]"),
         ]);
+        let pdf = |p: &Path| if p == Path::new("Pics/a.pdf") { "Pics/b c.pdf".into() } else { p.to_path_buf() };
+        assert_eq!(v.relink_files(&pdf)[0].1, "[p](Pics/b%20c.pdf#page=2) [[b c.pdf#page=3|x]]");
+        assert_eq!(v.backlinks(Path::new("Pics/a.pdf")).len(), 2);
         let old = Path::new("Pics/old.png");
         assert_eq!(v.backlinks(old).len(), 5);
         let one = |p: &Path| if p == old { "Pics/new (1).png".into() } else { p.to_path_buf() };

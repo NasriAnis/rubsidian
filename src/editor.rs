@@ -1035,7 +1035,7 @@ impl Editor {
     /// The link at `position`, and whether a plain click there is for editing instead.
     fn link_at(&self, position: Point<Pixels>) -> Option<(Target, bool)> {
         if let Some(path) = self.picture_at(position) {
-            return Some((Target::Picture(path), true));
+            return Some((Target::File(path), true));
         }
         let at = position - self.bounds.origin;
         let index = self.row_at(at.y);
