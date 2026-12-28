@@ -31,7 +31,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, name: linux-x86_64 }
-          - { os: macos-latest, name: macos-arm64 }
+          # An Intel machine building for Apple Silicon: GitHub is short of Apple Silicon machines, and
+          # jobs that wait for one are often dropped after 15 minutes.
+          - { os: macos-26-intel, name: macos-arm64, target: aarch64-apple-darwin, system: Darwin-arm64 }
           - { os: windows-latest, name: windows-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -39,9 +41,11 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: matrix.target
+        run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - run: scripts/get-pdfium.sh
+      - run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) }}
+      - run: scripts/get-pdfium.sh ${{ matrix.system }}
         shell: bash
       - name: Package
         shell: bash
@@ -61,7 +65,10 @@ jobs:
               app="$dir/Rubsidian.app/Contents"
               mkdir -p "$app/MacOS" "$app/Resources" "$app/Frameworks"
               cp vendor/pdfium/libpdfium.dylib "$app/Frameworks/"
-              cp target/release/rubsidian "$app/MacOS/"
+              cp "target/${{ matrix.target }}/release/rubsidian" "$app/MacOS/"
+              lipo -archs "$app/MacOS/rubsidian" "$app/Frameworks/libpdfium.dylib"
+              [ "$(lipo -archs "$app/MacOS/rubsidian")" = arm64 ]
+              [ "$(lipo -archs "$app/Frameworks/libpdfium.dylib")" = arm64 ]
               cp assets/logo/rubsidian.icns "$app/Resources/"
               version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
               sed "s/VERSION/$version/" assets/logo/Info.plist > "$app/Info.plist"
@@ -82,7 +89,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Also when a build is missing: macOS machines are not always to be had. Running the failed jobs again
+    # adds what was missing to the same release.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' }}
     needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
@@ -91,6 +100,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" rubsidian-* --repo "$GITHUB_REPOSITORY" --generate-notes
+      - shell: bash
+        run: |
+          ls rubsidian-linux-x86_64.tar.gz rubsidian-windows-x86_64.zip
+          export GH_REPO="$GITHUB_REPOSITORY"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" rubsidian-* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" rubsidian-* --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

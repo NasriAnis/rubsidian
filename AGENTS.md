@@ -196,6 +196,10 @@ release with the three downloads.** To release:
 1. Change `version` in `Cargo.toml`, run `cargo check` (updates `Cargo.lock`; the build uses `--locked`), commit, push.
 2. When that build is green: `git tag -a v0.1.2 -m "Rubsidian 0.1.2" && git push origin v0.1.2`.
 
+The macOS app is for Apple Silicon but built on an Intel machine (`macos-26-intel`), because jobs waiting for GitHub's
+Apple Silicon machines were often dropped after 15 minutes ("not acquired by Runner"). If a macOS build is still
+missing, the release goes out without it; `gh run rerun <run> --failed` builds it and adds it to the release.
+
 What is in the downloads: Linux has the program, icon, menu entry and `install-linux.sh`; macOS has
 `Rubsidian.app` (ad-hoc signed); Windows has the `.exe`. On Wayland the taskbar icon comes from the installed
 `rubsidian.desktop`, found through the app id `rubsidian`; keep those names the same.

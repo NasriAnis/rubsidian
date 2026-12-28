@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Fetches the PDFium library that shows PDF files into vendor/pdfium. Everything else builds without it.
+# Name a system, like Darwin-arm64, to get the library for that one instead of this one.
 # The build number has to match the `pdfium_…` version that the pdfium-render crate is made for.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 build=8179
-case "$(uname -s)-$(uname -m)" in
+case "${1:-$(uname -s)-$(uname -m)}" in
   Linux-x86_64) name=linux-x64 file=lib/libpdfium.so sum=b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b ;;
   Darwin-arm64) name=mac-arm64 file=lib/libpdfium.dylib sum=44b7c6f55dd33454d0909728bd0adf6c86a8e141b36f07a6b6f50e228e1dfb46 ;;
   MINGW*-x86_64 | MSYS*-x86_64) name=win-x64 file=bin/pdfium.dll sum=836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6 ;;
