@@ -25,15 +25,20 @@ fn copy(from: &Path, to: &Path) {
 
 impl Ui {
     fn new(light: bool, with_vault: bool) -> Ui {
+        let settings = Settings { light, ..Default::default() };
+        Ui::sized(settings, with_vault, 1280.)
+    }
+
+    fn sized(settings: Settings, with_vault: bool, width: f32) -> Ui {
         let dir = tempfile::tempdir().unwrap();
         copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault"), dir.path());
         let text = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
         let mut cx =
             HeadlessAppContext::with_platform(text, Arc::new(Assets), gpui_platform::current_headless_renderer);
         cx.update(workspace::init);
-        let settings = Settings { vault: with_vault.then(|| dir.path().into()), light, ..Default::default() };
+        let settings = Settings { vault: with_vault.then(|| dir.path().into()), ..settings };
         let window = cx
-            .open_window(size(px(1280.), px(820.)), |window, cx| cx.new(|cx| Workspace::new(settings, window, cx)))
+            .open_window(size(px(width), px(820.)), |window, cx| cx.new(|cx| Workspace::new(settings, window, cx)))
             .unwrap();
         let workspace = window.entity(&cx).unwrap();
         let mut ui = Ui { cx, window: window.into(), workspace, dir };
@@ -278,22 +283,46 @@ fn math_can_be_edited_in_place() {
     assert_eq!(ui.read("Math.md"), "so $xy^2$ ok\n$$\\frac{1}{2}$$");
 }
 
+/// Clicking a cell must land in that cell, also on its wrapped lines.
+#[test]
+fn wrapped_table_cells_are_clickable() {
+    let mut ui = Ui::new(false, true);
+    let long = "word ".repeat(60);
+    fs::write(ui.dir.path().join("Table.md"), format!("| A | B |\n|---|---|\n| left | {long}|\n| x | |\n\nend")).unwrap();
+    ui.wait(2100);
+    ui.run(note("Table.md"));
+    ui.keys("ctrl-end");
+    ui.shot("dark-table");
+    // The third line of the long cell.
+    ui.click(700., 262., MouseButton::Left);
+    ui.type_text("HERE");
+    ui.wait(600);
+    let text = ui.read("Table.md");
+    let at = text.find("HERE").expect("typed into the note");
+    assert!(at > text.find("word").unwrap() + 100 && at < text.find("| x").unwrap(), "{text}");
+}
+
 /// `NOTES=<dir> SHOTS=<dir>` renders every note in a folder, a screenful at a time.
 #[test]
 fn renders_given_notes() {
     let Some(dir) = std::env::var_os("NOTES").map(PathBuf::from) else { return };
-    let mut ui = Ui::new(false, true);
-    copy(&dir, &ui.dir.path().join("Given"));
-    ui.wait(2100);
     let mut notes: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
     notes.sort();
-    for name in notes {
-        ui.run(Cmd::OpenNote(Path::new("Given").join(&name)));
-        ui.run(Cmd::ToggleReading);
-        for page in 0..3 {
-            ui.shot(&format!("given-{}-{page}", name.to_string_lossy()));
-            ui.keys("pagedown");
+    for (layout, right, width) in [("open", 270., 1600.), ("closed", 270., 1600.), ("dragged", 480., 1280.), ("small", 480., 700.)] {
+        let mut ui = Ui::sized(Settings { right, ..Default::default() }, true, width);
+        copy(&dir, &ui.dir.path().join("Given"));
+        ui.wait(2100);
+        if layout == "closed" {
+            ui.run(Cmd::ToggleRight);
         }
-        ui.run(Cmd::ToggleReading);
+        for name in &notes {
+            ui.run(Cmd::OpenNote(Path::new("Given").join(name)));
+            ui.run(Cmd::ToggleReading);
+            for page in 0..2 {
+                ui.shot(&format!("given-{layout}-{}-{page}", name.to_string_lossy()));
+                ui.keys("pagedown");
+            }
+            ui.run(Cmd::ToggleReading);
+        }
     }
 }

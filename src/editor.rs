@@ -149,6 +149,10 @@ struct Visual {
     /// Displayed bytes on it.
     range: Range<usize>,
     text: ShapedLine,
+    /// Left edge; only table cells are indented.
+    x: Pixels,
+    /// Its text continues on the next one.
+    wraps: bool,
     top: Pixels,
     /// Tall formulas push the text down from `top`.
     shift: Pixels,
@@ -168,40 +172,74 @@ struct Row {
     image: Option<(PathBuf, Size<Pixels>)>,
     /// Font size of the block formula, reduced when it would not fit.
     display: Option<Pixels>,
+    /// Outer column widths of a table row.
+    columns: Rc<Vec<Pixels>>,
 }
 
+/// Text laid out on its own within a row: all of it, or one table cell.
+struct Piece {
+    range: Range<usize>,
+    x: Pixels,
+    wrap: Option<Pixels>,
+}
+
+/// Space between a cell's border and its text.
+const CELL_PAD: Pixels = px(12.);
+const TABLE_FONT: Pixels = px(15.);
+
 impl Row {
-    /// Shapes `line`, wrapping it at `wrap`.
-    fn new(line: markdown::Line, font_size: Pixels, line_height: Pixels, runs: &[TextRun], wrap: Option<Pixels>, window: &Window) -> Row {
-        let text: SharedString = line.text.clone().into();
-        let mut rest = window.text_system().shape_line(text.clone(), font_size, runs, None);
-        let layout = rest.clone();
-        let wrapped = wrap.and_then(|_| window.text_system().shape_text(text, font_size, runs, wrap, None).ok());
-        let mut ends = Vec::new();
-        if let Some(shaped) = wrapped.as_ref().and_then(|lines| lines.first()) {
-            for at in shaped.wrap_boundaries() {
-                ends.push(shaped.runs()[at.run_ix].glyphs[at.glyph_ix].index);
-            }
-        }
-        ends.push(line.text.len());
+    /// Shapes `line`, wrapping each piece on its own. Pieces are in text order.
+    fn new(line: markdown::Line, font_size: Pixels, line_height: Pixels, runs: &[TextRun], pieces: &[Piece], window: &Window) -> Row {
+        let layout = window.text_system().shape_line(line.text.clone().into(), font_size, runs, None);
         let baseline = (line_height - layout.ascent - layout.descent) / 2. + layout.ascent;
-        let (mut visuals, mut start, mut top) = (Vec::new(), 0, px(0.));
-        for (i, end) in ends.iter().copied().enumerate() {
-            let text = if i + 1 < ends.len() {
-                let (head, tail) = rest.split_at(end - start);
-                rest = tail;
-                head
-            } else {
-                std::mem::take(&mut rest)
-            };
-            let (mut shift, mut below) = (px(0.), px(0.));
-            for (_, formula, _) in line.maths.iter().filter(|m| (start..end).contains(&m.0.start)) {
-                shift = shift.max(formula.ascent(font_size) + px(3.) - baseline);
+        // How far formulas in `range` reach beyond an ordinary line, above and below.
+        let extra = |range: &Range<usize>| {
+            let (mut above, mut below) = (px(0.), px(0.));
+            for (_, formula, _) in line.maths.iter().filter(|m| range.contains(&m.0.start)) {
+                above = above.max(formula.ascent(font_size) + px(3.) - baseline);
                 below = below.max(formula.descent(font_size) + px(3.) - (line_height - baseline));
             }
-            visuals.push(Visual { range: start..end, text, top, shift });
-            top += line_height + shift + below;
-            start = end;
+            (above, below)
+        };
+        let split: Vec<Vec<Range<usize>>> = pieces
+            .iter()
+            .map(|piece| {
+                let Range { start, end } = piece.range.clone();
+                let mut lines = Vec::new();
+                let mut from = start;
+                if piece.wrap.is_some() && start < end {
+                    let text: SharedString = line.text[start..end].to_string().into();
+                    let runs = slice_runs(runs, &piece.range);
+                    let shaped = window.text_system().shape_text(text, font_size, &runs, piece.wrap, None);
+                    if let Some(shaped) = shaped.ok().and_then(|lines| lines.into_iter().next()) {
+                        for at in shaped.wrap_boundaries() {
+                            let to = start + shaped.runs()[at.run_ix].glyphs[at.glyph_ix].index;
+                            lines.push(from..to);
+                            from = to;
+                        }
+                    }
+                }
+                lines.push(from..end);
+                lines
+            })
+            .collect();
+        // First lines share a baseline across the cells of a table row.
+        let first = split.iter().map(|lines| extra(&lines[0]).0).fold(px(0.), Pixels::max);
+        let (mut visuals, mut height) = (Vec::new(), px(0.));
+        let (mut rest, mut at) = (layout.clone(), 0);
+        for (piece, lines) in pieces.iter().zip(&split) {
+            let mut top = px(0.);
+            for (i, range) in lines.iter().enumerate() {
+                let (above, below) = extra(range);
+                let shift = if i == 0 { first } else { above };
+                let (_, tail) = rest.split_at(range.start - at);
+                let (text, tail) = tail.split_at(range.len());
+                (rest, at) = (tail, range.end);
+                let wraps = i + 1 < lines.len();
+                visuals.push(Visual { range: range.clone(), text, x: piece.x, wraps, top, shift });
+                top += line_height + shift + below;
+            }
+            height = height.max(top);
         }
         Row {
             line,
@@ -211,9 +249,10 @@ impl Row {
             x: px(0.),
             above: px(0.),
             line_height,
-            height: top,
+            height,
             image: None,
             display: None,
+            columns: Default::default(),
         }
     }
 
@@ -230,7 +269,7 @@ impl Row {
             if start < end {
                 let base = self.layout.x_for_index(visual.range.start);
                 let (from, to) = (self.layout.x_for_index(start) - base, self.layout.x_for_index(end) - base);
-                rects.push(Bounds::new(point(from, visual.top + visual.shift), size(to - from, self.line_height)));
+                rects.push(Bounds::new(point(visual.x + from, visual.top + visual.shift), size(to - from, self.line_height)));
             }
         }
         rects
@@ -245,21 +284,23 @@ impl Row {
     fn caret(&self, source: usize) -> Point<Pixels> {
         let visual = &self.visuals[self.visual_of(source)];
         let x = self.layout.x_for_index(self.line.to_shown(source)) - self.layout.x_for_index(visual.range.start);
-        point(x, visual.top + visual.shift)
+        point(visual.x + x, visual.top + visual.shift)
     }
 
     /// Source offset nearest to a position relative to the row's text origin.
     fn hit(&self, at: Point<Pixels>) -> usize {
-        let visual = self.visuals.iter().rposition(|v| v.top <= at.y).unwrap_or(0);
+        let below = |v: &Visual| v.top <= at.y.max(px(0.)) && v.x <= at.x.max(px(0.)) + CELL_PAD;
+        let visual = self.visuals.iter().rposition(below).unwrap_or(0);
         self.hit_visual(visual, at.x)
     }
 
     fn hit_visual(&self, visual: usize, x: Pixels) -> usize {
-        let range = &self.visuals[visual].range;
+        let Visual { range, x: left, wraps, .. } = &self.visuals[visual];
+        let x = x - *left;
         let base = self.layout.x_for_index(range.start);
         let found = self.layout.closest_index_for_x(base + x.max(px(0.)));
         // The very end of a wrapped line is the start of the next one.
-        let last = if visual + 1 < self.visuals.len() {
+        let last = if *wraps {
             let text = &self.line.text[range.clone()];
             range.start + text.char_indices().next_back().map_or(0, |(i, _)| i)
         } else {
@@ -292,6 +333,8 @@ pub struct Editor {
     rows: Vec<Rc<Row>>,
     tops: Vec<Pixels>,
     cache: HashMap<u64, Rc<Row>>,
+    /// Column widths of the tables in the note.
+    tables: HashMap<u64, Rc<Vec<Pixels>>>,
     width: Pixels,
     bounds: Bounds<Pixels>,
     reveal: Option<usize>,
@@ -344,6 +387,7 @@ impl Editor {
             rows: vec![],
             tops: vec![],
             cache: HashMap::new(),
+            tables: HashMap::new(),
             width: px(0.),
             bounds: Bounds::default(),
             reveal: None,
@@ -385,6 +429,7 @@ impl Editor {
     /// Forget cached layouts, after the theme or the vault changed.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.cache.clear();
+        self.tables.clear();
         cx.notify();
     }
 
@@ -912,6 +957,7 @@ impl Editor {
     fn layout(&mut self, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
         if self.width != width {
             self.cache.clear();
+            self.tables.clear();
             self.width = width;
         }
         let theme = Theme::get(cx);
@@ -922,6 +968,8 @@ impl Editor {
         let mut y = px(0.);
         self.rows.clear();
         self.tops.clear();
+        let old_tables = std::mem::take(&mut self.tables);
+        let mut columns: Rc<Vec<Pixels>> = Default::default();
         for index in 0..lines {
             let start = self.starts[index];
             let src = &self.text[start..self.line_end(index)];
@@ -931,16 +979,33 @@ impl Editor {
             });
             let active = show_syntax && touched.start < ctx.group.end && ctx.group.start < touched.end;
             let position = (index - ctx.group.start, ctx.group.end - index);
+            if index == ctx.group.start {
+                columns = Default::default();
+                if let Block::Table { columns: count } = ctx.block
+                    && !active
+                {
+                    let mut hasher = DefaultHasher::new();
+                    (count, &self.text[start..self.line_end(ctx.group.end - 1)]).hash(&mut hasher);
+                    let key = hasher.finish();
+                    columns = old_tables.get(&key).cloned().unwrap_or_else(|| {
+                        Rc::new(self.measure_table(ctx, count, width, theme, window))
+                    });
+                    self.tables.insert(key, columns.clone());
+                }
+            }
             let mut hasher = DefaultHasher::new();
             (src, &ctx.block, &selection, active).hash(&mut hasher);
             if ctx.block != Block::Normal {
                 position.hash(&mut hasher);
             }
+            for column in columns.iter() {
+                f32::from(*column).to_bits().hash(&mut hasher);
+            }
             let key = hasher.finish();
             let row = self.cache.get(&key).or_else(|| old.get(&key)).cloned().unwrap_or_else(|| {
                 let exists = |name: &str| self.links.as_ref().is_none_or(|l| (l.exists)(name));
                 let line = markdown::parse(src, index, ctx, selection, active, &exists);
-                Rc::new(self.shape(line, index, ctx, width, theme, window))
+                Rc::new(self.shape(line, index, ctx, width, columns.clone(), theme, window))
             });
             self.cache.insert(key, row.clone());
             self.tops.push(y);
@@ -950,12 +1015,38 @@ impl Editor {
         y
     }
 
+    /// Column widths for the table `ctx` belongs to, sharing out `width` when it is tight.
+    fn measure_table(&self, ctx: &LineContext, count: usize, width: Pixels, theme: &Theme, window: &Window) -> Vec<Pixels> {
+        let (mut natural, mut least) = (vec![px(0.); count], vec![px(0.); count]);
+        for index in ctx.group.clone().filter(|i| *i != ctx.group.start + 1) {
+            let line = markdown::parse(self.line_text(index), index, ctx, None, false, &|_| true);
+            let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
+            let shaped = window.text_system().shape_line(line.text.clone().into(), TABLE_FONT, &runs, None);
+            for (column, cell) in line.cells.iter().enumerate() {
+                let span = |from: usize, to: usize| shaped.x_for_index(to) - shaped.x_for_index(from);
+                natural[column] = natural[column].max(span(cell.start, cell.end));
+                let mut at = cell.start;
+                for word in line.text[cell.clone()].split_inclusive(' ') {
+                    least[column] = least[column].max(span(at, at + word.trim_end().len()));
+                    at += word.len();
+                }
+            }
+        }
+        let room = width - CELL_PAD * (2 * count) as f32 - px(count as f32);
+        let mut widths = share_width(&natural, &least, room);
+        for width in &mut widths {
+            *width += CELL_PAD * 2.;
+        }
+        widths
+    }
+
     fn shape(
         &self,
         line: markdown::Line,
         index: usize,
         ctx: &LineContext,
         width: Pixels,
+        columns: Rc<Vec<Pixels>>,
         theme: &Theme,
         window: &mut Window,
     ) -> Row {
@@ -965,7 +1056,6 @@ impl Editor {
         let mut line_height = px(25.);
         let (mut above, mut below) = (px(0.), px(0.));
         let mut x = px(line.quote as f32 * 18.);
-        let mut wrap = true;
         match &line.kind {
             Kind::Heading(level) => {
                 (font_size, line_height) = [
@@ -991,8 +1081,8 @@ impl Editor {
                 (font_size, line_height, x) = (px(14.), px(24.), px(16.));
             }
             Kind::TableRow { .. } => {
-                (font_size, line_height, wrap) = (px(14.), px(24.), false);
-                (above, below) = (px(4.), px(4.));
+                (font_size, line_height) = (TABLE_FONT, px(23.));
+                (above, below) = (px(6.), px(6.));
             }
             Kind::TableRule => line_height = px(1.),
             Kind::Math => (font_size, line_height) = (px(14.), px(22.)),
@@ -1010,8 +1100,22 @@ impl Editor {
             below += px(3.);
         }
         let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
-        let wrap = wrap.then(|| (width - x - px(if line.kind == Kind::Code { 16. } else { 0. })).max(px(40.)));
-        let mut row = Row::new(line, font_size, line_height, &runs, wrap, window);
+        let mut pieces = Vec::new();
+        if let Kind::TableRow { .. } = line.kind {
+            let mut left = px(0.);
+            for (range, column) in line.cells.iter().zip(columns.iter()) {
+                // The spare pixel keeps rounding from wrapping text that just fits.
+                let wrap = Some(*column - CELL_PAD * 2. + px(1.));
+                pieces.push(Piece { range: range.clone(), x: left + CELL_PAD, wrap });
+                left += *column;
+            }
+        }
+        if pieces.is_empty() {
+            let wrap = (width - x - px(if line.kind == Kind::Code { 16. } else { 0. })).max(px(40.));
+            pieces.push(Piece { range: 0..line.text.len(), x: px(0.), wrap: Some(wrap) });
+        }
+        let mut row = Row::new(line, font_size, line_height, &runs, &pieces, window);
+        row.columns = columns;
         row.x = x;
         row.above = above;
         row.height += above + below;
@@ -1053,13 +1157,14 @@ impl Editor {
             underline: None,
             strikethrough: None,
         };
+        let shown_len = shown.len();
         // The placeholder is painted like text but holds no positions.
         let mut line = markdown::plain(&shown);
         if empty {
             line = markdown::plain("");
             line.text = shown;
         }
-        self.rows = vec![Rc::new(Row::new(line, font_size, line_height, &[run], None, window))];
+        self.rows = vec![Rc::new(Row::new(line, font_size, line_height, &[run], &[Piece { range: 0..shown_len, x: px(0.), wrap: None }], window))];
         self.tops = vec![px(0.)];
         line_height
     }
@@ -1082,6 +1187,59 @@ impl Editor {
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.from_utf16(range.start)..self.from_utf16(range.end)
     }
+}
+
+/// The part of `runs` that covers `range`.
+fn slice_runs(runs: &[TextRun], range: &Range<usize>) -> Vec<TextRun> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    for run in runs {
+        let (start, end) = (at.max(range.start), (at + run.len).min(range.end));
+        at += run.len;
+        if start < end {
+            out.push(TextRun { len: end - start, ..run.clone() });
+        }
+    }
+    out
+}
+
+/// Fits columns into `room`. Short columns keep their natural width and long ones split
+/// what is left, but none gets less than its longest word unless there is no other way.
+fn share_width(natural: &[Pixels], least: &[Pixels], room: Pixels) -> Vec<Pixels> {
+    let sum = |widths: &[Pixels]| widths.iter().fold(px(0.), |a, b| a + *b);
+    if sum(natural) <= room {
+        return natural.to_vec();
+    }
+    if sum(least) >= room {
+        let scale = (room / sum(least).max(px(1.))).max(0.);
+        return least.iter().map(|w| (*w * scale).max(px(24.))).collect();
+    }
+    let mut widths = vec![None; natural.len()];
+    let mut room = room;
+    loop {
+        let open: Vec<usize> = (0..widths.len()).filter(|i| widths[*i].is_none()).collect();
+        if open.is_empty() {
+            break;
+        }
+        let share = room / open.len() as f32;
+        let fixed = open
+            .iter()
+            .find(|i| least[**i] > share)
+            .map(|i| (*i, least[*i]))
+            .or_else(|| open.iter().find(|i| natural[**i] <= share).map(|i| (*i, natural[*i])));
+        match fixed {
+            Some((i, width)) => {
+                widths[i] = Some(width);
+                room -= width;
+            }
+            None => {
+                for i in open {
+                    widths[i] = Some(share);
+                }
+            }
+        }
+    }
+    widths.into_iter().flatten().collect()
 }
 
 fn text_run(len: usize, flags: u32, kind: &Kind, theme: &Theme) -> TextRun {
@@ -1498,7 +1656,7 @@ impl Element for Surface {
                     }
                 }
                 for visual in &row.visuals {
-                    let at = text_origin + point(px(0.), visual.top + visual.shift);
+                    let at = text_origin + point(visual.x, visual.top + visual.shift);
                     visual.text.paint(at, row.line_height, TextAlign::Left, None, window, cx).ok();
                 }
                 for (shown, formula, flags) in &row.line.maths {
@@ -1602,21 +1760,17 @@ fn paint_backdrop(
         Block::Front => {
             window.paint_quad(fill(bounds, theme.panel).corner_radii(rounded(8.)));
         }
-        Block::Table { widths } => {
+        Block::Table { .. } => {
             if matches!(row.line.kind, Kind::TableRow { .. } | Kind::TableRule) {
-                // Cells are padded monospace, so column edges follow from character counts.
-                let mono = window.text_system().resolve_font(&font(theme.mono.clone()));
-                let cell = window.text_system().layout_width(mono, px(14.), 'm');
-                let mut x = px(0.);
-                let total = cell * widths.iter().map(|w| w + 3).sum::<usize>() as f32;
+                let total = row.columns.iter().fold(px(1.), |a, b| a + *b);
                 if first {
-                    let head = line(px(0.), px(0.), total, bounds.size.height);
-                    window.paint_quad(fill(head, theme.panel));
+                    window.paint_quad(fill(line(px(0.), px(0.), total, bounds.size.height), theme.panel));
                     window.paint_quad(fill(line(px(0.), px(0.), total, px(1.)), theme.border));
                 }
                 window.paint_quad(fill(line(px(0.), bounds.size.height - px(1.), total, px(1.)), theme.border));
-                for width in std::iter::once(None).chain(widths.iter().map(Some)) {
-                    x += width.map_or(px(0.), |w| cell * (w + 3) as f32);
+                let mut x = px(0.);
+                for column in std::iter::once(&px(0.)).chain(row.columns.iter()) {
+                    x += *column;
                     window.paint_quad(fill(line(x, px(0.), px(1.), bounds.size.height), theme.border));
                 }
             }
@@ -1669,5 +1823,24 @@ fn paint_backdrop(
             }
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test; // gpui exports a `test` macro of its own
+
+    #[test]
+    fn columns_share_the_width() {
+        let share = |natural: &[f32], least: &[f32], room: f32| -> Vec<f32> {
+            let px = |v: &[f32]| v.iter().map(|w| gpui::px(*w)).collect::<Vec<_>>();
+            share_width(&px(natural), &px(least), gpui::px(room)).into_iter().map(f32::from).collect()
+        };
+        assert_eq!(share(&[100., 200.], &[50., 50.], 400.), [100., 200.]);
+        assert_eq!(share(&[100., 900.], &[50., 50.], 400.), [100., 300.]);
+        assert_eq!(share(&[500., 900.], &[50., 50.], 400.), [200., 200.]);
+        assert_eq!(share(&[500., 900.], &[300., 50.], 400.), [300., 100.]);
+        assert_eq!(share(&[500., 900.], &[300., 500.], 400.), [150., 250.]);
     }
 }

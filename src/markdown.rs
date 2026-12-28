@@ -32,8 +32,7 @@ pub enum Block {
     Normal,
     Front,
     Code { lang: Rc<str> },
-    /// Displayed width of each column, in characters.
-    Table { widths: Rc<Vec<usize>> },
+    Table { columns: usize },
     Quote { callout: Option<Rc<str>> },
     /// A `$$ ... $$` formula standing on its own.
     Math { tex: Rc<str> },
@@ -96,6 +95,8 @@ pub struct Line {
     pub links: Vec<Link>,
     /// Formulas within the text: the placeholder each one covers, and its style.
     pub maths: Vec<(Range<usize>, Rc<Formula>, u32)>,
+    /// The part of `text` in each column of a table row.
+    pub cells: Vec<Range<usize>>,
     /// A block formula shown under the line.
     pub display: Option<Rc<Formula>>,
     to_source: Vec<usize>,
@@ -194,15 +195,7 @@ pub fn contexts(text: &str) -> Vec<Context> {
             while end < lines.len() && lines[end].contains('|') {
                 end += 1;
             }
-            let mut widths = vec![0; cells(line).len()];
-            for row in lines[i..end].iter().enumerate().filter(|(n, _)| *n != 1).map(|(_, l)| l) {
-                for (cell, width) in cells(row).into_iter().zip(&mut widths) {
-                    let mut b = Builder::new(row, None);
-                    b.inline(cell, MONO, &|_| true);
-                    *width = (*width).max(b.text.chars().count());
-                }
-            }
-            Block::Table { widths: Rc::new(widths) }
+            Block::Table { columns: cells(line).len() }
         } else if line.trim_start().starts_with('>') {
             while end < lines.len() && lines[end].trim_start().starts_with('>') {
                 end += 1;
@@ -372,20 +365,20 @@ pub fn parse(
         Block::Table { .. } if group_active => {
             b.inline(0..end, MONO, exists);
         }
-        Block::Table { widths } => {
+        Block::Table { columns } => {
             let row = index - ctx.group.start;
             if row == 1 {
                 line_kind = Kind::TableRule;
             } else {
                 line_kind = Kind::TableRow { header: row == 0 };
                 let cells = cells(src);
-                for (column, width) in widths.iter().enumerate() {
+                for column in 0..*columns {
                     let cell = cells.get(column).cloned().unwrap_or(end..end);
-                    b.insert("  ", cell.start, MONO);
-                    let before = b.text.chars().count();
-                    b.inline(cell.clone(), MONO | if row == 0 { BOLD } else { 0 }, exists);
-                    let used = b.text.chars().count() - before;
-                    b.insert(&" ".repeat(width.saturating_sub(used) + 1), cell.end, MONO);
+                    let start = b.text.len();
+                    b.inline(cell.clone(), if row == 0 { BOLD } else { 0 }, exists);
+                    b.cells.push(start..b.text.len());
+                    // Keeps neighbouring cells from being shaped as one word.
+                    b.insert(" ", cell.end, 0);
                 }
             }
         }
@@ -475,6 +468,7 @@ struct Builder<'a> {
     to_source: Vec<usize>,
     links: Vec<Link>,
     maths: Vec<(Range<usize>, Rc<Formula>, u32)>,
+    cells: Vec<Range<usize>>,
     display: Option<Rc<Formula>>,
     /// Show formulas as their LaTeX, where nothing can draw them.
     raw_math: bool,
@@ -490,6 +484,7 @@ impl<'a> Builder<'a> {
             to_source: vec![],
             links: vec![],
             maths: vec![],
+            cells: vec![],
             display: None,
             raw_math: false,
         }
@@ -770,6 +765,7 @@ impl<'a> Builder<'a> {
             runs,
             links: self.links,
             maths: self.maths,
+            cells: self.cells,
             display: self.display,
             to_source: self.to_source,
             to_shown,
@@ -880,7 +876,7 @@ mod tests {
         let ctx = contexts(text);
         assert_eq!(ctx[1].group, 0..3);
         assert_eq!(ctx[4].block, Block::Code { lang: "rs".into() });
-        assert_eq!(ctx[8].block, Block::Table { widths: Rc::new(vec![2, 1]) });
+        assert_eq!(ctx[8].block, Block::Table { columns: 2 });
         assert_eq!(ctx[10].block, Block::Quote { callout: Some("tip".into()) });
         assert_eq!(continuation("  3. x"), Some(("  4. ".into(), false)));
         assert_eq!(continuation("- [x] a"), Some(("- [ ] ".into(), false)));

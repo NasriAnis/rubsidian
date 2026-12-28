@@ -219,6 +219,8 @@ pub struct Workspace {
     expanded: HashSet<PathBuf>,
     tree: Vec<TreeRow>,
     tree_scroll: UniformListScrollHandle,
+    /// Sidebar widths on screen: the chosen ones, or less in a small window.
+    shown: (f32, f32),
     side_scroll: [ScrollHandle; 2],
     grabs: [Grab; 3],
     search: Entity<Editor>,
@@ -307,6 +309,7 @@ impl Workspace {
             expanded: HashSet::new(),
             tree: vec![],
             tree_scroll: UniformListScrollHandle::new(),
+            shown: (settings.left, settings.right),
             side_scroll: Default::default(),
             grabs: Default::default(),
             search,
@@ -1258,7 +1261,7 @@ impl Workspace {
         let here = self.current_path().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
         div()
             .relative()
-            .w(px(self.settings.left))
+            .w(px(self.shown.0))
             .flex_none()
             .h_full()
             .flex()
@@ -1532,7 +1535,7 @@ impl Workspace {
         let shallowest = self.outline.iter().map(|(_, level, _)| *level).min().unwrap_or(1);
         div()
             .relative()
-            .w(px(self.settings.right))
+            .w(px(self.shown.1))
             .flex_none()
             .h_full()
             .flex()
@@ -2038,6 +2041,12 @@ impl Render for Workspace {
         let floating = matches!(window.window_decorations(), Decorations::Client { tiling } if !tiling.is_tiled())
             && !window.is_maximized();
         let known = self.has_vault();
+        // The note always keeps a readable width, however far the sidebars were dragged.
+        let open = |on: bool, width: f32| if on { width } else { 0. };
+        let wanted = open(self.left.is_some(), self.settings.left) + open(self.right.is_some(), self.settings.right);
+        let room = (f32::from(window.viewport_size().width) - 44. - 360.).max(120.);
+        let scale = (room / wanted.max(1.)).min(1.);
+        self.shown = (self.settings.left * scale, self.settings.right * scale);
         let content = match self.tabs.get(self.active) {
             Some(tab) if tab.path.is_some() => {
                 self.render_note(tab, tab.path.as_deref().unwrap(), cx).into_any_element()
