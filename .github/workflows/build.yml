@@ -66,9 +66,8 @@ jobs:
               mkdir -p "$app/MacOS" "$app/Resources" "$app/Frameworks"
               cp vendor/pdfium/libpdfium.dylib "$app/Frameworks/"
               cp "target/${{ matrix.target }}/release/rubsidian" "$app/MacOS/"
-              lipo -archs "$app/MacOS/rubsidian" "$app/Frameworks/libpdfium.dylib"
-              [ "$(lipo -archs "$app/MacOS/rubsidian")" = arm64 ]
-              [ "$(lipo -archs "$app/Frameworks/libpdfium.dylib")" = arm64 ]
+              lipo "$app/MacOS/rubsidian" -verify_arch arm64
+              lipo "$app/Frameworks/libpdfium.dylib" -verify_arch arm64
               cp assets/logo/rubsidian.icns "$app/Resources/"
               version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
               sed "s/VERSION/$version/" assets/logo/Info.plist > "$app/Info.plist"
