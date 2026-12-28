@@ -1,5 +1,5 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
-use crate::editor::{Editor, Event, Links, Mode, popup_shadow};
+use crate::editor::{Editor, Event, Links, Mode, Op, TableOp, popup_shadow};
 use crate::markdown::{self, Target};
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
@@ -45,6 +45,8 @@ pub enum Cmd {
     CopyLink(PathBuf),
     CollapseAll,
     Save,
+    /// Something for the open note's editor to do.
+    Editor(Op),
 }
 
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -85,6 +87,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Delete this note", Cmd::DeleteCurrent),
     ("Collapse all folders", Cmd::CollapseAll),
     ("Open another vault", Cmd::OpenVault),
+    ("Insert a table", Cmd::Editor(Op::InsertTable)),
 ];
 
 pub fn bind_keys(cx: &mut App) {
@@ -520,6 +523,10 @@ impl Workspace {
             cx.subscribe_in(&body, window, move |this, _, event, window, cx| match event {
                 Event::Changed => this.edited(id, cx),
                 Event::Open { target, new_tab } => this.follow(target.clone(), *new_tab, window, cx),
+                Event::Menu(at) => {
+                    let items = this.text_menu(cx);
+                    this.open_menu(*at, items, cx);
+                }
                 _ => {}
             }),
         ];
@@ -926,6 +933,12 @@ impl Workspace {
         let folder = self.current_path().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
         match cmd {
             Cmd::NewNote => self.new_note(&folder, window, cx),
+            Cmd::Editor(op) => {
+                self.focus_active(window, cx);
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.path.is_some()) {
+                    tab.body.clone().update(cx, |body, cx| body.perform(op, window, cx));
+                }
+            }
             Cmd::NewNoteIn(folder) => self.new_note(&folder, window, cx),
             Cmd::CreateNamed(name) => self.create_named(&name, false, window, cx),
             Cmd::NewFolder(parent) if self.has_vault() => {
@@ -1125,6 +1138,44 @@ impl Workspace {
     fn open_menu(&mut self, at: Point<Pixels>, items: Vec<(&'static str, &'static str, Cmd)>, cx: &mut Context<Self>) {
         self.menu = Some(Menu { at, items });
         cx.notify();
+    }
+
+    /// What a right-click in the note offers.
+    fn text_menu(&self, cx: &App) -> Vec<(&'static str, &'static str, Cmd)> {
+        let Some(tab) = self.tabs.get(self.active) else { return vec![] };
+        let body = tab.body.read(cx);
+        let mut items = vec![];
+        if body.has_selection() {
+            items.push(("copy", "Copy", Op::Copy));
+        }
+        if !body.reading {
+            if body.has_selection() {
+                items.insert(0, ("scissors", "Cut", Op::Cut));
+            }
+            items.push(("clipboard", "Paste", Op::Paste));
+            if let Some(header) = body.in_table() {
+                if !header {
+                    items.push(("between-horizontal-start", "Add row above", Op::Table(TableOp::RowAbove)));
+                }
+                items.extend([
+                    ("between-horizontal-start", "Add row below", Op::Table(TableOp::RowBelow)),
+                    ("between-vertical-start", "Add column left", Op::Table(TableOp::ColumnLeft)),
+                    ("between-vertical-start", "Add column right", Op::Table(TableOp::ColumnRight)),
+                ]);
+                if !header {
+                    items.push(("trash", "Delete row", Op::Table(TableOp::DeleteRow)));
+                }
+                items.push(("trash", "Delete column", Op::Table(TableOp::DeleteColumn)));
+                items.push(("trash", "Delete table", Op::Table(TableOp::Delete)));
+            } else {
+                if body.has_selection() {
+                    items.push(("pen-line", "Bold", Op::Bold));
+                    items.push(("code", "Code", Op::Code));
+                }
+                items.push(("table", "Insert table", Op::InsertTable));
+            }
+        }
+        items.into_iter().map(|(icon, label, op)| (icon, label, Cmd::Editor(op))).collect()
     }
 
     fn note_menu(path: &Path) -> Vec<(&'static str, &'static str, Cmd)> {
@@ -1774,15 +1825,9 @@ impl Workspace {
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .cursor(CursorStyle::IBeam)
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                                 // The empty space around the text belongs to the text.
-                                editor.update(cx, |editor, cx| {
-                                    window.focus(&editor.focus, cx);
-                                    let end = editor.text().len();
-                                    if !editor.reading {
-                                        editor.jump(end, cx);
-                                    }
-                                });
+                                editor.update(cx, |editor, cx| editor.press_around(event, window, cx));
                                 cx.stop_propagation();
                             })
                             .child(

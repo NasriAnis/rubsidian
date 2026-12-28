@@ -133,20 +133,19 @@ fn is_table_rule(line: &str) -> bool {
     line.contains('-') && line.contains('|') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
-/// Trimmed source ranges of a table row's cells.
-fn cells(line: &str) -> Vec<Range<usize>> {
+/// Source ranges between the pipes of a table row, one per cell, padding included.
+pub fn slots(line: &str) -> Vec<Range<usize>> {
     let mut edges = Vec::new();
-    let (mut escaped, mut depth) = (false, 0);
-    let bytes = line.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
+    let (mut escaped, mut link) = (false, false);
+    for (i, b) in line.bytes().enumerate() {
         match b {
             b'\\' if !escaped => {
                 escaped = true;
                 continue;
             }
-            b'[' if bytes.get(i + 1) == Some(&b'[') => depth = 1,
-            b']' => depth = 0,
-            b'|' if !escaped && depth == 0 => edges.push(i),
+            b'[' if line[i..].starts_with("[[") => link = line[i..].contains("]]"),
+            b']' => link = false,
+            b'|' if !escaped && !link => edges.push(i),
             _ => {}
         }
         escaped = false;
@@ -154,15 +153,24 @@ fn cells(line: &str) -> Vec<Range<usize>> {
     let mut start = 0;
     let mut out = Vec::new();
     for edge in edges.into_iter().chain([line.len()]) {
-        let raw = &line[start..edge];
-        let outer = (start == 0 || edge == line.len()) && raw.trim().is_empty();
+        let outer = (start == 0 || edge == line.len()) && line[start..edge].trim().is_empty();
         if !outer {
-            let from = start + raw.len() - raw.trim_start().len();
-            out.push(from.min(edge)..from + raw.trim().len());
+            out.push(start..edge);
         }
         start = edge + 1;
     }
     out
+}
+
+/// The text of a cell without its padding. In an empty cell, where text would go.
+pub fn trim_cell(line: &str, slot: &Range<usize>) -> Range<usize> {
+    let raw = &line[slot.clone()];
+    if raw.trim().is_empty() {
+        let at = (slot.start + raw.starts_with(' ') as usize).min(slot.end);
+        return at..at;
+    }
+    let start = slot.start + raw.len() - raw.trim_start().len();
+    start..start + raw.trim().len()
 }
 
 pub fn contexts(text: &str) -> Vec<Context> {
@@ -191,11 +199,11 @@ pub fn contexts(text: &str) -> Vec<Context> {
             }
             let lang = line.trim_start().trim_start_matches(c).split_whitespace().next();
             Block::Code { lang: lang.unwrap_or("").into() }
-        } else if line.contains('|') && lines.get(i + 1).is_some_and(|l| is_table_rule(l)) {
+        } else if lines.get(i + 1).is_some_and(|l| is_table_rule(l)) && line.contains('|') && !slots(line).is_empty() {
             while end < lines.len() && lines[end].contains('|') {
                 end += 1;
             }
-            Block::Table { columns: cells(line).len() }
+            Block::Table { columns: slots(line).len() }
         } else if line.trim_start().starts_with('>') {
             while end < lines.len() && lines[end].trim_start().starts_with('>') {
                 end += 1;
@@ -371,9 +379,17 @@ pub fn parse(
                 line_kind = Kind::TableRule;
             } else {
                 line_kind = Kind::TableRow { header: row == 0 };
-                let cells = cells(src);
+                let slots = slots(src);
+                let caret = selection.as_ref().filter(|s| s.is_empty()).map(|s| s.start);
                 for column in 0..*columns {
-                    let cell = cells.get(column).cloned().unwrap_or(end..end);
+                    let mut cell = slots.get(column).map_or(end..end, |slot| trim_cell(src, slot));
+                    // Show the spaces being typed at the end of a cell.
+                    if let (Some(slot), Some(caret)) = (slots.get(column), caret)
+                        && slot.start <= caret
+                        && caret <= slot.end
+                    {
+                        cell.end = cell.end.max(caret);
+                    }
                     let start = b.text.len();
                     b.inline(cell.clone(), if row == 0 { BOLD } else { 0 }, exists);
                     b.cells.push(start..b.text.len());
@@ -443,7 +459,11 @@ pub fn parse(
                     marker = Some(m);
                 }
                 b.inline(start..end, if done { STRIKE | MUTED } else { 0 }, exists);
-            } else if let Some(target) = image_target(src).filter(|_| selection.is_none()) {
+            } else if let Some(target) = image_target(src) {
+                // The picture stays in place below its source.
+                if selection.is_some() {
+                    b.emit(0..end, SYNTAX);
+                }
                 line_kind = Kind::Image(target);
             } else {
                 b.inline(at..end, 0, exists);
@@ -603,6 +623,8 @@ impl<'a> Builder<'a> {
                             }
                             _ => (inner, open..open + len),
                         };
+                        // Within tables the pipe of a link is escaped.
+                        let name = name.strip_suffix('\\').unwrap_or(name);
                         let found = name.starts_with('#') || exists(name);
                         let look = LINK | if found { 0 } else { MISSING };
                         let done = open + len + 2;
@@ -852,6 +874,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn table_cells_are_found() {
+        let cells = |src: &str| slots(src).iter().map(|s| src[trim_cell(src, s)].to_string()).collect::<Vec<_>>();
+        assert_eq!(cells(r"| a \| b | [[x|y]] |  |"), [r"a \| b", "[[x|y]]", ""]);
+        assert_eq!(cells("a | b"), ["a", "b"]);
+        assert_eq!(cells("| [[a | b |"), ["[[a", "b"]);
+        assert_eq!(trim_cell("|    |", &(1..5)), 2..2);
+        assert_eq!(trim_cell("||", &(1..1)), 1..1);
+        assert_eq!(contexts("|\n|-")[0].block, Block::Normal);
     }
 
     #[test]

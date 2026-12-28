@@ -45,8 +45,22 @@ pub enum Op {
     Redo,
     Bold,
     Italic,
+    Code,
     ToggleTask,
+    InsertTable,
+    Table(TableOp),
     Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TableOp {
+    RowAbove,
+    RowBelow,
+    ColumnLeft,
+    ColumnRight,
+    DeleteRow,
+    DeleteColumn,
+    Delete,
 }
 
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -120,6 +134,8 @@ pub enum Event {
     Next,
     Blur,
     Open { target: Target, new_tab: bool },
+    /// The text was right-clicked.
+    Menu(Point<Pixels>),
 }
 
 /// What the document needs to know about the vault around it.
@@ -137,7 +153,7 @@ struct Change {
     typing: bool,
 }
 
-struct Suggest {
+pub(crate) struct Suggest {
     /// Where the text after `[[` starts.
     from: usize,
     items: Vec<String>,
@@ -287,6 +303,13 @@ impl Row {
         point(visual.x + x, visual.top + visual.shift)
     }
 
+    /// The visual lines at a horizontal position: all of them, or those of one table cell.
+    fn visuals_at(&self, x: Pixels) -> Range<usize> {
+        let last = self.visuals.iter().rposition(|v| v.x <= x.max(px(0.)) + CELL_PAD).unwrap_or(0);
+        let first = self.visuals.iter().position(|v| v.x == self.visuals[last].x).unwrap_or(0);
+        first..last + 1
+    }
+
     /// Source offset nearest to a position relative to the row's text origin.
     fn hit(&self, at: Point<Pixels>) -> usize {
         let below = |v: &Visual| v.top <= at.y.max(px(0.)) && v.x <= at.x.max(px(0.)) + CELL_PAD;
@@ -320,16 +343,16 @@ pub struct Editor {
     /// Where the scrollbar thumb was grabbed, while it is dragged.
     pub grab: Grab,
     pub links: Option<Rc<Links>>,
-    text: String,
-    starts: Vec<usize>,
-    contexts: Vec<LineContext>,
-    selected: Range<usize>,
+    pub(crate) text: String,
+    pub(crate) starts: Vec<usize>,
+    pub(crate) contexts: Vec<LineContext>,
+    pub(crate) selected: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
-    goal_x: Option<Pixels>,
+    pub(crate) goal_x: Option<Pixels>,
     undo: Vec<Change>,
     redo: Vec<Change>,
-    suggest: Option<Suggest>,
+    pub(crate) suggest: Option<Suggest>,
     rows: Vec<Rc<Row>>,
     tops: Vec<Pixels>,
     cache: HashMap<u64, Rc<Row>>,
@@ -337,8 +360,11 @@ pub struct Editor {
     tables: HashMap<u64, Rc<Vec<Pixels>>>,
     width: Pixels,
     bounds: Bounds<Pixels>,
-    reveal: Option<usize>,
+    pub(crate) reveal: Option<usize>,
     dragging: bool,
+    /// While the mouse is pressed, the selection from before: Markdown shows and hides by
+    /// that one, so nothing moves under the pointer.
+    frozen: Option<Option<Range<usize>>>,
     pressed_link: Option<(Target, bool)>,
     caret_on: bool,
     blink: Option<Task<()>>,
@@ -362,6 +388,7 @@ impl Editor {
                 this.blink = None;
                 this.suggest = None;
                 this.dragging = false;
+                this.frozen = None;
                 cx.emit(Event::Blur);
                 cx.notify();
             }),
@@ -392,6 +419,7 @@ impl Editor {
             bounds: Bounds::default(),
             reveal: None,
             dragging: false,
+            frozen: None,
             pressed_link: None,
             caret_on: true,
             blink: None,
@@ -412,6 +440,7 @@ impl Editor {
         self.redo.clear();
         self.marked = None;
         self.suggest = None;
+        self.frozen = None;
         let keep = self.boundary(self.selected.end);
         self.selected = keep..keep;
         self.reparse();
@@ -440,7 +469,7 @@ impl Editor {
     }
 
     pub fn jump(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let offset = self.boundary(offset);
+        let offset = self.snap(self.boundary(offset));
         self.selected = offset..offset;
         self.reveal = Some(offset);
         cx.notify();
@@ -460,19 +489,19 @@ impl Editor {
         offset
     }
 
-    fn head(&self) -> usize {
+    pub(crate) fn head(&self) -> usize {
         if self.reversed { self.selected.start } else { self.selected.end }
     }
 
-    fn line_of(&self, offset: usize) -> usize {
+    pub(crate) fn line_of(&self, offset: usize) -> usize {
         self.starts.partition_point(|s| *s <= offset).saturating_sub(1)
     }
 
-    fn line_end(&self, line: usize) -> usize {
+    pub(crate) fn line_end(&self, line: usize) -> usize {
         self.starts.get(line + 1).map_or(self.text.len(), |next| next - 1)
     }
 
-    fn line_text(&self, line: usize) -> &str {
+    pub(crate) fn line_text(&self, line: usize) -> &str {
         &self.text[self.starts[line]..self.line_end(line)]
     }
 
@@ -494,8 +523,8 @@ impl Editor {
 
     // ---- editing ----------------------------------------------------------
 
-    fn set_head(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
-        let offset = self.boundary(offset);
+    pub(crate) fn set_head(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        let offset = self.snap(self.boundary(offset));
         let anchor = if self.reversed { self.selected.end } else { self.selected.start };
         let anchor = if extend { anchor } else { offset };
         self.selected = anchor.min(offset)..anchor.max(offset);
@@ -506,7 +535,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn replace(&mut self, range: Range<usize>, new: &str, typing: bool, cx: &mut Context<Self>) {
+    pub(crate) fn replace(&mut self, range: Range<usize>, new: &str, typing: bool, cx: &mut Context<Self>) {
         if self.reading {
             return;
         }
@@ -541,6 +570,7 @@ impl Editor {
 
     fn after_edit(&mut self, selected: Range<usize>, cx: &mut Context<Self>) {
         self.reparse();
+        self.frozen = None;
         self.selected = selected;
         self.reversed = false;
         self.goal_x = None;
@@ -561,12 +591,20 @@ impl Editor {
         if back { self.redo.push(change) } else { self.undo.push(change) }
         self.marked = None;
         self.after_edit(selected, cx);
+        if self.selected.is_empty() && !self.on_table_rule(self.line_of(end.min(self.text.len()))) {
+            let at = self.snap(self.selected.end);
+            self.selected = at..at;
+        }
     }
 
     /// Wraps the selection in `mark`, or unwraps it when already wrapped.
     fn toggle_wrap(&mut self, mark: &str, cx: &mut Context<Self>) {
         let Range { start, end } = self.selected.clone();
         let n = mark.len();
+        let cell = |at| self.cell_at(at).map(|cell| (cell.line, cell.column));
+        if cell(start) != cell(end) {
+            return;
+        }
         if self.text[..start].ends_with(mark) && self.text[end..].starts_with(mark) {
             let inner = self.text[start..end].to_string();
             self.replace(start - n..end + n, &inner, false, cx);
@@ -594,7 +632,8 @@ impl Editor {
                 let text = self.line_text(line);
                 let indent = &text[..text.len() - text.trim_start().len()];
                 let indent = &indent[..indent.len().min(head - start)];
-                self.replace(self.selected.clone(), &format!("\n{indent}"), false, cx)
+                let text = format!("\n{indent}");
+                self.input(self.selected.clone(), &text, false, cx);
             }
         }
     }
@@ -673,10 +712,22 @@ impl Editor {
 
     fn target(&mut self, to: Move, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let head = self.head();
-        let line = self.line_of(head);
         if !matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown) {
             self.goal_x = None;
         }
+        if let Some(cell) = self.cell_at(head)
+            && !matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown | Move::Top | Move::Bottom)
+        {
+            let plain = if matches!(to, Move::Home | Move::End) { head } else { self.plain_target(to, window, cx) };
+            return self.cell_target(&cell, to, plain);
+        }
+        self.plain_target(to, window, cx)
+    }
+
+    /// `target` without regard for table cells.
+    fn plain_target(&mut self, to: Move, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let head = self.head();
+        let line = self.line_of(head);
         match to {
             Move::Left => {
                 self.text[..head].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
@@ -710,19 +761,29 @@ impl Editor {
                 let x = *self.goal_x.get_or_insert(caret.origin.x);
                 let page = self.scroll.bounds().size.height * 0.85;
                 let start = self.starts[line];
-                let visual = self.rows[line].visual_of(head - start);
+                let row = &self.rows[line];
+                let visual = row.visual_of(head - start);
                 let land = |line: usize, visual: usize| {
                     let row = &self.rows[line];
                     self.boundary(self.starts[line] + row.hit_visual(visual, x - row.x))
                 };
+                // The first or last line of text in a row, or in the table cell under the caret.
+                let enter = |line: usize, top: bool| {
+                    let row = &self.rows[line];
+                    let mut found = row.visuals_at(x - row.x);
+                    land(line, if top { found.start } else { found.next_back().unwrap_or(0) })
+                };
+                let beside = |line: usize| row.visuals.get(line).is_some_and(|v| v.x == row.visuals[visual].x);
+                let is_rule = |line: usize| self.rows.get(line).is_some_and(|row| row.line.kind == Kind::TableRule);
+                let above = line.checked_sub(1).and_then(|l| if is_rule(l) { l.checked_sub(1) } else { Some(l) });
+                let below = line + 1 + is_rule(line + 1) as usize;
                 // Arrow keys go by visual line, so padding between rows cannot trap the caret.
                 match to {
-                    Move::Up if visual > 0 => land(line, visual - 1),
-                    Move::Up if line == 0 => 0,
-                    Move::Up => land(line - 1, self.rows[line - 1].visuals.len() - 1),
-                    Move::Down if visual + 1 < self.rows[line].visuals.len() => land(line, visual + 1),
-                    Move::Down if line + 1 == self.rows.len() => self.text.len(),
-                    Move::Down => land(line + 1, 0),
+                    Move::Up if visual > 0 && beside(visual - 1) => land(line, visual - 1),
+                    Move::Up => above.map_or(0, |line| enter(line, false)),
+                    Move::Down if beside(visual + 1) => land(line, visual + 1),
+                    Move::Down if below >= self.rows.len() => self.text.len(),
+                    Move::Down => enter(below, true),
                     Move::PageUp if caret.top() < page => 0,
                     Move::PageUp => self.offset_in_row(self.row_at(caret.top() - page), point(x, caret.top() - page)),
                     _ => self.offset_in_row(self.row_at(caret.bottom() + page), point(x, caret.bottom() + page)),
@@ -737,6 +798,9 @@ impl Editor {
 
     /// `at` is relative to the document's origin.
     fn offset_in_row(&self, row: usize, at: Point<Pixels>) -> usize {
+        // The rule under a table's header is only a line; it takes no clicks.
+        let rule = self.rows.get(row).is_some_and(|r| r.line.kind == Kind::TableRule);
+        let row = row - rule as usize;
         let Some(r) = self.rows.get(row) else { return 0 };
         let start = self.starts.get(row).copied().unwrap_or(self.text.len());
         self.boundary(start + r.hit(at - point(r.x, self.tops[row] + r.above)))
@@ -786,7 +850,7 @@ impl Editor {
         }
     }
 
-    fn perform(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn perform(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
         if self.reading && !matches!(op, Op::Go(_) | Op::Copy | Op::SelectAll) {
             return;
         }
@@ -812,6 +876,9 @@ impl Editor {
                     Move::Right if collapse => self.selected.end,
                     _ => self.target(to, window, cx),
                 };
+                if !collapse && self.leave_table(to, offset, cx) {
+                    return;
+                }
                 self.set_head(offset, false, cx);
                 self.suggest = None;
             }
@@ -823,41 +890,109 @@ impl Editor {
                 let mut range = self.selected.clone();
                 if range.is_empty() {
                     let head = self.head();
-                    let other = self.target(to, window, cx);
-                    range = head.min(other)..head.max(other);
+                    if to == Move::Left && self.erase_marker(cx) {
+                        return;
+                    }
+                    let other = self.plain_target(to, window, cx);
+                    range = self.erase_range(other, cx);
                     if to == Move::Left && self.text[..head].ends_with("[[") && self.text[head..].starts_with("]]") {
                         range = head - 1..head + 2;
                     }
                 }
                 if !range.is_empty() {
-                    self.replace(range, "", false, cx);
+                    self.input(range, "", false, cx);
                 }
             }
-            Op::SelectAll => self.select_all(cx),
-            Op::Newline => self.newline(cx),
-            Op::Indent => self.shift_lines(true, cx),
-            Op::Outdent => self.shift_lines(false, cx),
+            Op::SelectAll => match self.cell_at(self.head()).map(|cell| cell.text) {
+                // First the cell, then everything.
+                Some(cell) if !cell.is_empty() && self.selected != cell && !self.reading => {
+                    self.selected = cell;
+                    self.reversed = false;
+                    cx.notify();
+                }
+                _ => self.select_all(cx),
+            },
+            Op::Newline => {
+                if !self.enter_cell(cx) {
+                    self.newline(cx);
+                }
+            }
+            Op::Indent | Op::Outdent => {
+                if !self.tab_cell(op == Op::Indent, cx) {
+                    self.shift_lines(op == Op::Indent, cx);
+                }
+            }
             Op::Copy | Op::Cut => {
                 if !self.selected.is_empty() {
                     let text = self.text[self.selected.clone()].to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     if op == Op::Cut {
-                        self.replace(self.selected.clone(), "", false, cx);
+                        self.input(self.selected.clone(), "", false, cx);
                     }
                 }
             }
             Op::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace(self.selected.clone(), &text, false, cx);
+                    self.input(self.selected.clone(), &text, false, cx);
                 }
             }
             Op::Undo => self.step_history(true, cx),
             Op::Redo => self.step_history(false, cx),
             Op::Bold => self.toggle_wrap("**", cx),
             Op::Italic => self.toggle_wrap("*", cx),
+            Op::Code => self.toggle_wrap("`", cx),
+            Op::InsertTable => self.insert_table(cx),
+            Op::Table(op) => self.table_op(op, cx),
             Op::ToggleTask => self.toggle_task(self.line_of(self.head()), cx),
             Op::Cancel => {}
         }
+    }
+
+    /// Backspace right after a bullet, number or checkbox takes one level off the list.
+    fn erase_marker(&mut self, cx: &mut Context<Self>) -> bool {
+        let head = self.head();
+        let line = self.line_of(head);
+        let Some(ctx) = self.contexts.get(line) else { return false };
+        let (start, src) = (self.starts[line], self.line_text(line));
+        let parsed = markdown::parse(src, line, ctx, None, false, &|_| true);
+        if parsed.marker.is_none() || head != start + parsed.content_start() {
+            return false;
+        }
+        if parsed.level > 0 {
+            self.shift_lines(false, cx);
+        } else {
+            let prefix = &src[..head - start];
+            let quote = prefix.rfind('>').map_or(0, |i| i + 1);
+            let marker = prefix.len() - prefix[quote..].trim_start().len();
+            self.replace(start + marker..head, "", false, cx);
+        }
+        true
+    }
+
+    /// Whether the caret is in a table, and if so whether it is in the header.
+    pub fn in_table(&self) -> Option<bool> {
+        let cell = self.cell_at(self.head())?;
+        Some(cell.line == self.contexts[cell.line].group.start)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    fn right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Document {
+            return;
+        }
+        cx.stop_propagation();
+        window.focus(&self.focus, cx);
+        let offset = self.offset_at(event.position);
+        if self.selected.is_empty() || offset < self.selected.start || offset > self.selected.end {
+            self.goal_x = None;
+            self.set_head(offset, false, cx);
+            self.reveal = None;
+        }
+        self.suggest = None;
+        cx.emit(Event::Menu(event.position));
     }
 
     fn scroll_by(&self, by: Pixels) {
@@ -886,6 +1021,16 @@ impl Editor {
         hit.then_some(index)
     }
 
+    /// A press beside the text acts on the line next to it; one below goes to the end.
+    pub fn press_around(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading || event.position.y < self.bounds.bottom() {
+            return self.mouse_down(event, window, cx);
+        }
+        window.focus(&self.focus, cx);
+        self.goal_x = None;
+        self.jump(self.text.len(), cx);
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         if let Some(line) = self.task_at(event.position) {
@@ -895,6 +1040,7 @@ impl Editor {
             self.reveal = None;
             return;
         }
+        let before = self.focus.is_focused(window).then(|| self.selected.clone());
         window.focus(&self.focus, cx);
         let follow = event.modifiers.secondary(cx);
         self.pressed_link = self
@@ -907,22 +1053,25 @@ impl Editor {
         let offset = self.offset_at(event.position);
         self.goal_x = None;
         self.dragging = true;
+        self.frozen = Some(before);
+        let cell = self.cell_at(offset).map(|cell| cell.text);
         match event.click_count {
             2 => {
                 let line = self.line_of(offset);
-                let start = self.starts[line];
-                let word = self.line_text(line).split_word_bound_indices().find(|(i, w)| {
-                    start + i + w.len() > offset || start + i + w.len() == self.line_end(line)
+                let within = cell.unwrap_or(self.starts[line]..self.line_end(line));
+                let word = self.text[within.clone()].split_word_bound_indices().find(|(i, w)| {
+                    let end = within.start + i + w.len();
+                    end > offset || end == within.end
                 });
                 if let Some((i, word)) = word {
-                    self.selected = start + i..start + i + word.len();
+                    self.selected = within.start + i..within.start + i + word.len();
                     self.reversed = false;
                 }
                 self.dragging = false;
             }
             3 => {
                 let line = self.line_of(offset);
-                self.selected = self.starts[line]..self.line_end(line);
+                self.selected = cell.unwrap_or(self.starts[line]..self.line_end(line));
                 self.reversed = false;
                 self.dragging = false;
             }
@@ -939,11 +1088,20 @@ impl Editor {
             if offset != self.head() {
                 self.set_head(offset, true, cx);
             }
+        } else if event.pressed_button.is_none() && self.frozen.is_some() {
+            self.release(cx);
+        }
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        self.dragging = false;
+        if self.frozen.take().is_some() {
+            cx.notify();
         }
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        self.dragging = false;
+        self.release(cx);
         if let Some((target, new_tab)) = self.pressed_link.take()
             && self.link_at(event.position).is_some_and(|(now, _)| now == target)
         {
@@ -962,9 +1120,12 @@ impl Editor {
         }
         let theme = Theme::get(cx);
         let old = std::mem::take(&mut self.cache);
-        let show_syntax = !self.reading && self.focus.is_focused(window);
+        let focused = !self.reading && self.focus.is_focused(window);
+        let revealing = self.frozen.clone().unwrap_or(Some(self.selected.clone())).filter(|_| focused);
+        let show_syntax = revealing.is_some();
+        let selected = revealing.unwrap_or(0..0);
         let lines = self.starts.len();
-        let touched = self.line_of(self.selected.start)..self.line_of(self.selected.end) + 1;
+        let touched = self.line_of(selected.start)..self.line_of(selected.end) + 1;
         let mut y = px(0.);
         self.rows.clear();
         self.tops.clear();
@@ -975,9 +1136,14 @@ impl Editor {
             let src = &self.text[start..self.line_end(index)];
             let ctx = &self.contexts[index];
             let selection = (show_syntax && touched.contains(&index)).then(|| {
-                self.selected.start.max(start) - start..(self.selected.end - start).min(src.len())
+                selected.start.max(start) - start..(selected.end - start).min(src.len())
             });
-            let active = show_syntax && touched.start < ctx.group.end && ctx.group.start < touched.end;
+            let touches = show_syntax && touched.start < ctx.group.end && ctx.group.start < touched.end;
+            let active = match ctx.block {
+                // Tables only show their source while the row under the header is being typed.
+                Block::Table { .. } => show_syntax && selected.is_empty() && touched.start == ctx.group.start + 1,
+                _ => touches,
+            };
             let position = (index - ctx.group.start, ctx.group.end - index);
             if index == ctx.group.start {
                 columns = Default::default();
@@ -986,9 +1152,11 @@ impl Editor {
                 {
                     let mut hasher = DefaultHasher::new();
                     (count, &self.text[start..self.line_end(ctx.group.end - 1)]).hash(&mut hasher);
+                    let shown = touches.then(|| selected.clone());
+                    shown.as_ref().map(|s| (s.start as isize - start as isize, s.end as isize - start as isize)).hash(&mut hasher);
                     let key = hasher.finish();
                     columns = old_tables.get(&key).cloned().unwrap_or_else(|| {
-                        Rc::new(self.measure_table(ctx, count, width, theme, window))
+                        Rc::new(self.measure_table(ctx, count, shown, width, theme, window))
                     });
                     self.tables.insert(key, columns.clone());
                 }
@@ -1004,7 +1172,12 @@ impl Editor {
             let key = hasher.finish();
             let row = self.cache.get(&key).or_else(|| old.get(&key)).cloned().unwrap_or_else(|| {
                 let exists = |name: &str| self.links.as_ref().is_none_or(|l| (l.exists)(name));
-                let line = markdown::parse(src, index, ctx, selection, active, &exists);
+                let mut line = markdown::parse(src, index, ctx, selection, active, &exists);
+                let image = |target: &str| self.links.as_ref().and_then(|links| (links.image)(target));
+                if matches!(&line.kind, Kind::Image(target) if image(target).is_none()) {
+                    // Without a picture to show, show what it should have been.
+                    line = markdown::parse(src, index, ctx, Some(0..0), active, &exists);
+                }
                 Rc::new(self.shape(line, index, ctx, width, columns.clone(), theme, window))
             });
             self.cache.insert(key, row.clone());
@@ -1016,10 +1189,25 @@ impl Editor {
     }
 
     /// Column widths for the table `ctx` belongs to, sharing out `width` when it is tight.
-    fn measure_table(&self, ctx: &LineContext, count: usize, width: Pixels, theme: &Theme, window: &Window) -> Vec<Pixels> {
-        let (mut natural, mut least) = (vec![px(0.); count], vec![px(0.); count]);
-        for index in ctx.group.clone().filter(|i| *i != ctx.group.start + 1) {
-            let line = markdown::parse(self.line_text(index), index, ctx, None, false, &|_| true);
+    /// `selected` shows some Markdown, which the columns make room for.
+    fn measure_table(
+        &self,
+        ctx: &LineContext,
+        count: usize,
+        selected: Option<Range<usize>>,
+        width: Pixels,
+        theme: &Theme,
+        window: &Window,
+    ) -> Vec<Pixels> {
+        let (mut natural, mut least) = (vec![px(36.); count], vec![px(0.); count]);
+        let rows = ctx.group.clone().filter(|i| *i != ctx.group.start + 1).flat_map(|index| {
+            let (start, end) = (self.starts[index], self.line_end(index));
+            let touched = selected.as_ref().filter(|s| s.start <= end && s.end >= start);
+            let touched = touched.map(|s| Some(s.start.max(start) - start..s.end.min(end) - start));
+            std::iter::once(None).chain(touched).map(move |selection| (index, selection))
+        });
+        for (index, selection) in rows {
+            let line = markdown::parse(self.line_text(index), index, ctx, selection, false, &|_| true);
             let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
             let shaped = window.text_system().shape_line(line.text.clone().into(), TABLE_FONT, &runs, None);
             for (column, cell) in line.cells.iter().enumerate() {
@@ -1073,9 +1261,6 @@ impl Editor {
                 font_size = px(14.);
                 line_height = px(22.);
                 x = px(16.);
-                if line.kind == Kind::Fence && line.text.is_empty() {
-                    line_height = px(12.);
-                }
             }
             Kind::Front => {
                 (font_size, line_height, x) = (px(14.), px(24.), px(16.));
@@ -1135,7 +1320,10 @@ impl Editor {
             if let Some((path, (w, h))) = path.and_then(|p| Some((p.clone(), image::image_dimensions(p).ok()?))) {
                 let shown = width.min(px(w as f32));
                 let shown = size(shown, shown * (h as f32 / w.max(1) as f32));
-                row.height = shown.height + px(16.);
+                if row.line.text.is_empty() {
+                    row.height = px(0.);
+                }
+                row.height += shown.height + px(16.);
                 row.image = Some((path, shown));
             }
         }
@@ -1246,6 +1434,10 @@ fn text_run(len: usize, flags: u32, kind: &Kind, theme: &Theme) -> TextRun {
     let has = |f: u32| flags & f != 0;
     let mono = has(flag::MONO | flag::CODE);
     let mut font = font(if mono { theme.mono.clone() } else { UI_FONT.into() });
+    if mono {
+        // Joined signs like != would hide what is being edited.
+        font.features = FontFeatures::disable_ligatures();
+    }
     if has(flag::BOLD) {
         font.weight = if matches!(kind, Kind::Heading(_)) { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
     }
@@ -1344,7 +1536,7 @@ impl EntityInputHandler for Editor {
         if document && at_caret && text == "]" && self.text[range.start..].starts_with(']') {
             return self.set_head(range.start + 1, false, cx);
         }
-        self.replace(range.clone(), text, true, cx);
+        let range = self.input(range, text, true, cx);
         if document && at_caret && text == "[" && self.text[..range.start].ends_with('[') && !self.reading {
             let at = range.start + 1;
             self.replace(at..at, "]]", false, cx);
@@ -1365,9 +1557,9 @@ impl EntityInputHandler for Editor {
             return;
         }
         let range = range.map(|r| self.range_from_utf16(&r)).or(self.marked.take()).unwrap_or(self.selected.clone());
-        let start = range.start;
-        self.replace(range, text, false, cx);
-        self.marked = (!text.is_empty()).then(|| start..start + text.len());
+        let placed = self.input(range, text, false, cx);
+        let start = placed.start;
+        self.marked = (!placed.is_empty()).then_some(placed);
         if let Some(selected) = selected {
             let base = self.utf16_len(start);
             self.selected = self.range_from_utf16(&(base + selected.start..base + selected.end));
@@ -1441,7 +1633,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::edit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, e, _, cx| this.mouse_up(e, cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
             .child(Surface { editor: cx.entity() })
             .children(popup)
     }
@@ -1551,7 +1744,7 @@ impl Element for Surface {
                 .filter_map(|i| {
                     let (path, size) = editor.rows[i].image.clone()?;
                     let element = img(path).w(size.width).h(size.height).rounded_md().into_any_element();
-                    Some((element, bounds.origin + point(px(0.), editor.tops[i] + px(8.)), size))
+                    Some((element, bounds.origin + point(px(0.), editor.tops[i] + editor.rows[i].height - size.height - px(8.)), size))
                 })
                 .collect();
             (visible, images, shift)
@@ -1615,6 +1808,16 @@ impl Element for Surface {
             .then(|| editor.caret_bounds(editor.head()) + editor.bounds.origin);
         let marked = editor.marked.clone().map(|r| (editor.caret_bounds(r.start), editor.caret_bounds(r.end)));
         let origin = bounds.origin - point(prepared.shift, px(0.));
+        // An outline marks the table cell being edited.
+        let cell = editor.cell_at(editor.head()).filter(|_| focused && !editor.reading && editor.selected.is_empty());
+        let cell = cell.and_then(|cell| {
+            let (row, top) = (editor.rows.get(cell.line)?, *editor.tops.get(cell.line)?);
+            let width = *row.columns.get(cell.column)?;
+            let left = row.columns[..cell.column].iter().fold(px(0.), |a, b| a + *b);
+            // The header has its own top border; other rows share that of the row above.
+            let up = if editor.contexts[cell.line].group.start == cell.line { px(0.) } else { px(1.) };
+            Some(Bounds::new(origin + point(left, top - up), size(width + px(1.), row.height + up)))
+        });
 
         // Fields clip their own overflow; documents rely on the scroll container.
         let mask = field.then(|| ContentMask { bounds });
@@ -1682,6 +1885,9 @@ impl Element for Surface {
             }
             for image in &mut prepared.images {
                 image.paint(window, cx);
+            }
+            if let Some(cell) = cell {
+                window.paint_quad(quad(cell, px(2.), transparent_black(), px(1.5), theme.accent, BorderStyle::Solid));
             }
             if let Some((from, to)) = marked {
                 let line = Bounds::from_corners(origin + from.bottom_left(), origin + to.bottom_left() + point(px(0.), px(1.)));

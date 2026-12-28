@@ -2,6 +2,8 @@
 use gpui::*;
 use std::prelude::v1::test; // gpui exports a `test` macro of its own
 use rubsidian::assets::Assets;
+use rubsidian::editor::{Op, TableOp};
+use rubsidian::markdown;
 use rubsidian::workspace::{self, Cmd, Settings, Workspace};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -300,6 +302,234 @@ fn wrapped_table_cells_are_clickable() {
     let text = ui.read("Table.md");
     let at = text.find("HERE").expect("typed into the note");
     assert!(at > text.find("word").unwrap() + 100 && at < text.find("| x").unwrap(), "{text}");
+}
+
+const REP: &str = "## REP prefixes
+
+| Prefix            | Full name                       | Repeats while...           |
+| ----------------- | ------------------------------- | -------------------------- |
+| `REP`             | Repeat                          | `ECX != 0`                 |
+| `REPE` / `REPZ`   | Repeat while Equal/Zero         | `ECX != 0` **and** `ZF = 1` |
+| `REPNE` / `REPNZ` | Repeat while Not Equal/Not Zero | `ECX != 0` **and** `ZF = 0` |
+
+`REPE` and `REPZ` are the same opcode.
+";
+
+/// Opens a note called T with `text`; `edited` saves and reads it back.
+fn open_text(text: &str) -> Ui {
+    let mut ui = Ui::new(false, true);
+    fs::write(ui.dir.path().join("T.md"), text).unwrap();
+    ui.wait(2100);
+    ui.run(note("T.md"));
+    ui.keys("ctrl-home");
+    ui
+}
+
+fn edited(ui: &mut Ui) -> String {
+    ui.wait(600);
+    ui.read("T.md")
+}
+
+fn table(ui: &mut Ui, op: TableOp) {
+    ui.run(Cmd::Editor(Op::Table(op)));
+}
+
+#[test]
+fn tables_are_edited_in_their_cells() {
+    let mut ui = open_text(REP);
+    ui.keys("down down down tab");
+    ui.shot("dark-cell");
+    ui.keys("end");
+    ui.type_text(" it now|");
+    assert_eq!(edited(&mut ui), REP.replace("| Repeat   ", "| Repeat it now\\|   "));
+    ui.shot("dark-cell-typed");
+    // Backspace stops at the start of the cell.
+    for _ in 0..20 {
+        ui.keys("backspace");
+    }
+    ui.type_text("New");
+    assert!(edited(&mut ui).contains("| `REP`             | New   "));
+    // Tab goes on to the next cell and row, Enter goes down, both add rows at the end.
+    ui.keys("tab tab");
+    ui.type_text("!");
+    assert!(edited(&mut ui).contains("| `REPE` / `REPZ`!  "));
+    ui.keys("enter enter");
+    ui.type_text("last");
+    ui.keys("tab shift-tab tab tab tab");
+    ui.type_text("end");
+    let text = edited(&mut ui);
+    assert_eq!(text.lines().filter(|l| l.starts_with('|')).count(), 7, "{text}");
+    assert!(text.contains("\n| last"), "{text}");
+    assert!(text.contains("\n| end"), "{text}");
+    ui.shot("dark-cell-rows");
+}
+
+#[test]
+fn tables_survive_selections() {
+    let small = "above\n\n| a1 | b1 |\n|---|---|\n| a2 | b2 |\n\nbelow";
+    // Across cells only their text goes.
+    let mut ui = open_text(small);
+    ui.keys("down down right shift-right shift-right shift-right delete");
+    assert_eq!(edited(&mut ui), small.replace("a1", "a").replace("b1", "1"));
+    ui.keys("ctrl-z");
+    assert_eq!(edited(&mut ui), small);
+    // From text into a table.
+    let mut ui = open_text(small);
+    ui.keys("right shift-down shift-down shift-right");
+    ui.type_text("X");
+    let text = edited(&mut ui);
+    assert!(text.starts_with("aX\n|") && text.contains("| b1 |\n|---|---|\n| a2 | b2 |"), "{text}");
+    // Next to a table, Backspace and Delete never join lines onto it.
+    let mut ui = open_text("x\n| a | b |\n|---|---|\n| c | d |\nbelow");
+    ui.keys("end delete down down down home backspace");
+    ui.type_text("!");
+    assert_eq!(edited(&mut ui), "x\n| a | b |\n|---|---|\n| c | d! |\nbelow");
+    // The first Ctrl+A takes the cell, the second everything.
+    ui.keys("ctrl-a");
+    ui.type_text("D");
+    assert!(edited(&mut ui).contains("| c | D |"));
+    ui.keys("ctrl-a ctrl-a delete");
+    assert_eq!(edited(&mut ui), "");
+}
+
+#[test]
+fn tables_can_be_built_and_reshaped() {
+    let mut ui = Ui::new(false, true);
+    ui.run(Cmd::CreateNamed("T".into()));
+    // By hand.
+    ui.type_text("| a | b |");
+    ui.keys("enter");
+    ui.type_text("|---|---|");
+    ui.keys("enter");
+    ui.type_text("1");
+    ui.keys("tab");
+    ui.type_text("2");
+    assert_eq!(edited(&mut ui), "| a | b |\n|---|---|\n| 1  | 2  |");
+    // Down leaves a table that ends the note.
+    ui.keys("down");
+    ui.type_text("after");
+    assert_eq!(edited(&mut ui), "| a | b |\n|---|---|\n| 1  | 2  |\nafter");
+    ui.keys("up");
+    table(&mut ui, TableOp::ColumnLeft);
+    ui.type_text("new");
+    table(&mut ui, TableOp::RowAbove);
+    ui.type_text("up");
+    let text = edited(&mut ui);
+    let cells = |text: &str| -> Vec<Vec<String>> {
+        let rows = text.lines().filter(|l| l.starts_with('|') && !l.contains("--"));
+        rows.map(|l| markdown::slots(l).iter().map(|s| l[s.clone()].trim().to_string()).collect()).collect()
+    };
+    assert_eq!(cells(&text).concat().join(","), ",a,b,up,,,new,1,2", "{text}");
+    table(&mut ui, TableOp::DeleteRow);
+    table(&mut ui, TableOp::DeleteColumn);
+    assert_eq!(cells(&edited(&mut ui)).concat().join(","), "a,b,1,2");
+    table(&mut ui, TableOp::Delete);
+    assert_eq!(edited(&mut ui), "\nafter");
+    // From the menu.
+    ui.run(Cmd::Editor(Op::InsertTable));
+    ui.type_text("x");
+    ui.keys("tab tab");
+    ui.type_text("y");
+    let text = edited(&mut ui);
+    assert_eq!(cells(&text).concat().join(","), "x,,y,", "{text}");
+    assert!(text.ends_with("|\n\nafter"), "{text}");
+}
+
+#[test]
+fn clicking_does_not_move_the_text() {
+    let mut ui = open_text(&format!("{REP}\n# A heading\n\nSome **bold** text"));
+    ui.shot("dark-before-click");
+    let press = |ui: &mut Ui, x: f32, y: f32| ui.click(x, y, MouseButton::Left);
+    // The third column of the second body row, see the screenshot.
+    press(&mut ui, 850., 350.);
+    ui.shot("dark-after-click");
+    ui.type_text("Z");
+    let text = edited(&mut ui);
+    let row = text.lines().find(|l| l.contains('Z') && l.starts_with('|')).unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(markdown::slots(row).len(), 3);
+    ui.click(850., 350., MouseButton::Right);
+    ui.shot("dark-table-menu");
+}
+
+#[test]
+fn pressing_shows_no_syntax_until_release() {
+    let mut ui = open_text("first\n\n## A heading\n\n![[pic.png]]\n\n```rs\nlet a = 1 != 2;\n```\nend");
+    image::RgbaImage::from_pixel(200, 80, image::Rgba([90, 140, 200, 255])).save(ui.dir.path().join("pic.png")).unwrap();
+    ui.wait(2100);
+    ui.shot("dark-press-0");
+    let position = point(px(420.), px(228.));
+    let down = MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+    ui.cx.update_window(ui.window, |_, window, cx| window.dispatch_event(PlatformInput::MouseDown(down), cx)).unwrap();
+    ui.settle();
+    ui.shot("dark-press-1");
+    let up = MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+    ui.cx.update_window(ui.window, |_, window, cx| window.dispatch_event(PlatformInput::MouseUp(up), cx)).unwrap();
+    ui.settle();
+    ui.shot("dark-press-2");
+    ui.keys("down down");
+    ui.shot("dark-press-3");
+    // Below the last line the click goes to the end.
+    ui.click(600., 640., MouseButton::Left);
+    ui.type_text("!");
+    ui.shot("dark-press-4");
+    assert!(edited(&mut ui).ends_with("end!"));
+    // Beside a line, in the margin, it goes to that line.
+    ui.click(320., 175., MouseButton::Left);
+    ui.type_text("?");
+    assert!(edited(&mut ui).starts_with("?first"));
+}
+
+#[test]
+fn backspace_takes_off_list_markers() {
+    let mut ui = open_text("- one\n    - two\n- [ ] three");
+    ui.keys("down backspace");
+    assert_eq!(edited(&mut ui), "- one\n- two\n- [ ] three");
+    ui.keys("backspace down backspace");
+    assert_eq!(edited(&mut ui), "- one\ntwo\nthree");
+}
+
+/// Whatever is pressed, pipes only ever appear in rows of intact tables.
+#[test]
+fn random_editing_never_breaks_a_table() {
+    let text = "ab\n\n| é | b c | [[x\\|y]] |\n|---|:-:|---|\n| $x$ | **d** |  |\n| | | f\n\n- li\n\nz | w\n-|-\n1 | 2\nend";
+    const KEYS: &[&str] = &[
+        "left", "right", "up", "down", "home", "end", "ctrl-left", "ctrl-right", "shift-left", "shift-right",
+        "shift-up", "shift-down", "ctrl-shift-right", "backspace", "delete", "ctrl-backspace", "ctrl-delete",
+        "enter", "tab", "shift-tab", "ctrl-x", "ctrl-v", "ctrl-b", "ctrl-z", "ctrl-shift-z", "pageup", "pagedown",
+    ];
+    for seed in 1..=6u64 {
+        let mut ui = open_text(text);
+        let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15);
+        let mut log = Vec::new();
+        for step in 0..160 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let pick = (state % 40) as usize;
+            match KEYS.get(pick) {
+                Some(key) => {
+                    log.push(*key);
+                    ui.keys(key);
+                }
+                None => {
+                    let typed = ["q", " ", "é", "*", "`"][pick % 5];
+                    log.push(typed);
+                    ui.type_text(typed);
+                }
+            }
+            if step % 8 == 7 {
+                let now = edited(&mut ui);
+                let contexts = markdown::contexts(&now);
+                for (line, ctx) in now.split('\n').zip(&contexts) {
+                    let table = matches!(ctx.block, markdown::Block::Table { .. });
+                    assert!(table || markdown::slots(line).len() < 2, "seed {seed} {log:?}\n{now}");
+                    if let markdown::Block::Table { columns } = ctx.block {
+                        assert!(markdown::slots(line).len() <= columns, "seed {seed} {log:?}\n{now}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `NOTES=<dir> SHOTS=<dir>` renders every note in a folder, a screenful at a time.

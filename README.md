@@ -13,6 +13,7 @@ the look, icon and name are its own.
 - Tabs with back/forward; sessions are restored
 - Live preview: Markdown shows only where the caret is. Reading view with Ctrl+E
 - `[[links]]` with completion, tags, tasks, callouts, code, tables, images, properties
+- Tables edited in place: Tab and Enter move between cells and add rows, right-click adds or deletes rows and columns
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
 

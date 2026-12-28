@@ -12,12 +12,13 @@ macro_rules! icons {
 }
 
 icons!(
-    "arrow-left", "arrow-right", "book-open", "calendar-days", "check", "chevron-down",
-    "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "copy",
+    "arrow-left", "arrow-right", "between-horizontal-start", "between-vertical-start", "book-open", "calendar-days", "check", "chevron-down",
+    "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "clipboard",
+    "code", "copy",
     "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
     "folder-open", "folder-plus", "info", "lightbulb", "link", "list", "logo", "minus", "moon",
-    "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "search", "square",
-    "square-pen", "sun", "terminal", "trash", "triangle-alert", "x",
+    "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "scissors", "search", "square",
+    "square-pen", "sun", "table", "terminal", "trash", "triangle-alert", "x",
 );
 
 pub struct Assets;
