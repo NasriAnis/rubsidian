@@ -3,7 +3,7 @@
 A native Markdown vault editor in Rust on gpui. It has Obsidian's layout and workflow, with its own name,
 colors, icon and wording. Repo: https://github.com/NasriAnis/rubsidian
 
-State on 2026-12-28: version 0.1.1, tags `v0.1.0` and `v0.1.1`. `README.md` is for users; this file is for
+State on 2026-12-28: version 1.0.0, tags `v0.1.0`, `v0.1.1` and `v1.0.0`. `README.md` is for users; this file is for
 building it further. When something here stops being true, fix it in the same change.
 
 ## What the owner asked for
