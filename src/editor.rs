@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
@@ -134,8 +134,15 @@ pub enum Event {
     Next,
     Blur,
     Open { target: Target, new_tab: bool },
+    /// Images were pasted.
+    Attach(Vec<Attachment>),
     /// The text was right-clicked.
     Menu(Point<Pixels>),
+}
+
+pub enum Attachment {
+    Data { ext: &'static str, bytes: Vec<u8> },
+    File(PathBuf),
 }
 
 /// What the document needs to know about the vault around it.
@@ -185,7 +192,8 @@ struct Row {
     above: Pixels,
     line_height: Pixels,
     height: Pixels,
-    image: Option<(PathBuf, Size<Pixels>)>,
+    /// Images and where they are within the row.
+    images: Vec<(PathBuf, Bounds<Pixels>)>,
     /// Font size of the block formula, reduced when it would not fit.
     display: Option<Pixels>,
     /// Outer column widths of a table row.
@@ -266,7 +274,7 @@ impl Row {
             above: px(0.),
             line_height,
             height,
-            image: None,
+            images: vec![],
             display: None,
             columns: Default::default(),
         }
@@ -670,6 +678,11 @@ impl Editor {
         };
     }
 
+    /// Puts `text` in place of the selection.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input(self.selected.clone(), text, false, cx);
+    }
+
     fn toggle_task(&mut self, line: usize, cx: &mut Context<Self>) {
         let text = self.line_text(line);
         let start = self.starts[line];
@@ -932,7 +945,14 @@ impl Editor {
                 }
             }
             Op::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let Some(item) = cx.read_from_clipboard() else { return };
+                let code = self.contexts.get(self.line_of(self.head())).is_some_and(|c| matches!(c.block, Block::Code { .. }));
+                if self.mode == Mode::Document
+                    && !code
+                    && let Some(images) = pasted_images(&item)
+                {
+                    cx.emit(Event::Attach(images));
+                } else if let Some(text) = item.text() {
                     self.input(self.selected.clone(), &text, false, cx);
                 }
             }
@@ -1173,10 +1193,10 @@ impl Editor {
             let row = self.cache.get(&key).or_else(|| old.get(&key)).cloned().unwrap_or_else(|| {
                 let exists = |name: &str| self.links.as_ref().is_none_or(|l| (l.exists)(name));
                 let mut line = markdown::parse(src, index, ctx, selection, active, &exists);
-                let image = |target: &str| self.links.as_ref().and_then(|links| (links.image)(target));
-                if matches!(&line.kind, Kind::Image(target) if image(target).is_none()) {
+                let missing = |p: &markdown::Picture| self.image_path(&p.target).is_none();
+                if line.pictures.iter().any(missing) {
                     // Without a picture to show, show what it should have been.
-                    line = markdown::parse(src, index, ctx, Some(0..0), active, &exists);
+                    line = markdown::parse(src, index, ctx, Some(0..src.len()), active, &exists);
                 }
                 Rc::new(self.shape(line, index, ctx, width, columns.clone(), theme, window))
             });
@@ -1315,19 +1335,38 @@ impl Editor {
                 row.display = Some(size);
             }
         }
-        if let Kind::Image(target) = &row.line.kind {
-            let path = self.links.as_ref().and_then(|links| (links.image)(target));
-            if let Some((path, (w, h))) = path.and_then(|p| Some((p.clone(), image::image_dimensions(p).ok()?))) {
-                let shown = width.min(px(w as f32));
-                let shown = size(shown, shown * (h as f32 / w.max(1) as f32));
-                if row.line.text.is_empty() {
-                    row.height = px(0.);
+        if !row.line.pictures.is_empty() {
+            // Side by side under the text, wrapping like words.
+            let gap = px(8.);
+            let room = (width - x).max(px(40.));
+            let mut at = point(x, if row.line.text.trim().is_empty() { above } else { row.height - below });
+            let mut tallest = px(0.);
+            for picture in &row.line.pictures {
+                let Some(path) = self.image_path(&picture.target) else { continue };
+                let Some((w, h)) = image_size(&path) else { continue };
+                let shown = match picture.size {
+                    Some((w, Some(h))) => size(px(w), px(h)),
+                    Some((want, None)) => size(px(want), px(want * h / w)),
+                    None => size(px(w), px(h)),
+                };
+                let shown = shown.map(|side| side * (room / shown.width).min(1.));
+                if at.x > x && at.x + shown.width > x + room {
+                    at = point(x, at.y + tallest + gap);
+                    tallest = px(0.);
                 }
-                row.height += shown.height + px(16.);
-                row.image = Some((path, shown));
+                row.images.push((path, Bounds::new(at + point(px(0.), gap), shown)));
+                at.x += shown.width + gap;
+                tallest = tallest.max(shown.height);
+            }
+            if !row.images.is_empty() {
+                row.height = at.y + tallest + gap * 2. + below;
             }
         }
         row
+    }
+
+    fn image_path(&self, target: &str) -> Option<PathBuf> {
+        self.links.as_ref().and_then(|links| (links.image)(target))
     }
 
     fn field_layout(&mut self, window: &mut Window, cx: &App) -> Pixels {
@@ -1375,6 +1414,64 @@ impl Editor {
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.from_utf16(range.start)..self.from_utf16(range.end)
     }
+}
+
+/// Size of an image as it is shown, going by its content rather than its name.
+fn image_size(path: &Path) -> Option<(f32, f32)> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation::*;
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(decoder.orientation(), Ok(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH));
+    let (w, h) = if turned { (h, w) } else { (w, h) };
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
+/// The image files a file manager put on the clipboard as text.
+fn copied_images(text: &str) -> Option<Vec<Attachment>> {
+    let file = |line: &str| {
+        let path = match line.strip_prefix("file://") {
+            Some(address) => PathBuf::from(crate::vault::decode(address)),
+            None => PathBuf::from(line),
+        };
+        let usable = path.is_absolute() && path.is_file() && image_size(&path).is_some();
+        usable.then_some(Attachment::File(path))
+    };
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.map(file).collect::<Option<Vec<_>>>().filter(|files| !files.is_empty())
+}
+
+/// The images on the clipboard, in a format notes can show.
+fn pasted_images(item: &ClipboardItem) -> Option<Vec<Attachment>> {
+    let mut found = Vec::new();
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                let ext = match image.format {
+                    ImageFormat::Png => "png",
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    ImageFormat::Svg => "svg",
+                    _ => {
+                        let mut png = std::io::Cursor::new(Vec::new());
+                        let decoded = image::load_from_memory(&image.bytes).ok()?;
+                        decoded.write_to(&mut png, image::ImageFormat::Png).ok()?;
+                        found.push(Attachment::Data { ext: "png", bytes: png.into_inner() });
+                        continue;
+                    }
+                };
+                found.push(Attachment::Data { ext, bytes: image.bytes.clone() });
+            }
+            ClipboardEntry::ExternalPaths(paths) => {
+                let images = paths.paths().iter().filter(|path| image_size(path).is_some());
+                found.extend(images.cloned().map(Attachment::File));
+            }
+            _ => {}
+        }
+    }
+    if found.is_empty() { copied_images(&item.text()?) } else { Some(found) }
 }
 
 /// The part of `runs` that covers `range`.
@@ -1739,14 +1836,13 @@ impl Element for Surface {
             let first = editor.row_at(clip.top() - bounds.top());
             let last = editor.row_at(clip.bottom() - bounds.top()) + 1;
             let visible = first..last.min(editor.rows.len());
-            let images: Vec<_> = visible
-                .clone()
-                .filter_map(|i| {
-                    let (path, size) = editor.rows[i].image.clone()?;
-                    let element = img(path).w(size.width).h(size.height).rounded_md().into_any_element();
-                    Some((element, bounds.origin + point(px(0.), editor.tops[i] + editor.rows[i].height - size.height - px(8.)), size))
-                })
-                .collect();
+            let mut images = Vec::new();
+            for i in visible.clone() {
+                for (path, at) in &editor.rows[i].images {
+                    let element = img(path.clone()).w(at.size.width).h(at.size.height).rounded_md().into_any_element();
+                    images.push((element, bounds.origin + point(px(0.), editor.tops[i]) + at.origin, at.size));
+                }
+            }
             (visible, images, shift)
         });
         let images = images

@@ -64,7 +64,6 @@ pub enum Kind {
     Front,
     TableRow { header: bool },
     TableRule,
-    Image(String),
     Math,
 }
 
@@ -83,6 +82,14 @@ pub struct Link {
     pub revealed: bool,
 }
 
+/// An embedded image file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub target: String,
+    /// Width, and maybe height, when the link sets them: `|300` or `|300x200`.
+    pub size: Option<(f32, Option<f32>)>,
+}
+
 #[derive(Debug)]
 pub struct Line {
     pub kind: Kind,
@@ -97,6 +104,8 @@ pub struct Line {
     pub maths: Vec<(Range<usize>, Rc<Formula>, u32)>,
     /// The part of `text` in each column of a table row.
     pub cells: Vec<Range<usize>>,
+    /// Images shown under the text.
+    pub pictures: Vec<Picture>,
     /// A block formula shown under the line.
     pub display: Option<Rc<Formula>>,
     to_source: Vec<usize>,
@@ -306,17 +315,61 @@ pub fn continuation(line: &str) -> Option<(String, bool)> {
     Some((line[..line.len() - quote.len()].to_string(), quote.is_empty()))
 }
 
-pub fn image_target(line: &str) -> Option<String> {
-    let line = line.trim();
-    let target = if let Some(inner) = line.strip_prefix("![[").and_then(|l| l.strip_suffix("]]")) {
-        inner.split('|').next()?
-    } else {
-        let rest = line.strip_prefix("![")?.strip_suffix(')')?;
-        rest.split_once("](")?.1
+/// Whether a link target is an image file of the vault.
+fn is_picture(target: &str) -> bool {
+    let ext = target.rsplit('.').next().unwrap_or("").to_lowercase();
+    !target.contains("://") && ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str())
+}
+
+/// An `![[embed]]` or `![label](address)`.
+struct Embed {
+    len: usize,
+    label: Range<usize>,
+    target: String,
+    size: Option<(f32, Option<f32>)>,
+}
+
+/// The embed that `s` starts with.
+fn embed(s: &str) -> Option<Embed> {
+    let size = |label: &str| {
+        let label = label.trim();
+        let (w, h) = label.split_once('x').map_or((label, None), |(w, h)| (w, Some(h)));
+        let number = |n: &str| n.parse::<u16>().ok().filter(|n| *n > 0).map(f32::from);
+        Some((number(w)?, h.and_then(number)))
     };
-    let ext = target.rsplit('.').next()?.to_lowercase();
-    (!target.contains("]]") && ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()))
-        .then(|| target.to_string())
+    if let Some(inner) = s.strip_prefix("![[") {
+        let len = inner.find("]]").filter(|len| *len > 0)?;
+        let mut parts = inner[..len].split('|');
+        let target = parts.next()?.split('#').next()?.trim().to_string();
+        return Some(Embed { len: len + 5, label: 3..3 + len, target, size: parts.next_back().and_then(size) });
+    }
+    let mid = s.strip_prefix("![")?.find("](")? + 2;
+    let label = &s[2..mid];
+    if label.contains('[') {
+        return None;
+    }
+    let start = mid + 2;
+    let rest = &s[start..];
+    let mut depth = 0;
+    let end = rest.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+        None
+    });
+    // Brackets that do not pair up belong to the text around the link.
+    let end = end.or_else(|| rest.find(')')).filter(|end| *end > 0)?;
+    let address = rest[..end].split(" \"").next()?.trim();
+    let address = address.strip_prefix('<').and_then(|a| a.strip_suffix('>')).unwrap_or(address);
+    Some(Embed {
+        len: start + end + 1,
+        label: if label.is_empty() { start..start + end } else { 2..mid },
+        target: address.to_string(),
+        size: label.rsplit_once('|').and_then(|(_, label)| size(label)),
+    })
 }
 
 /// `selection` is the caret or selection in line offsets; Markdown it touches is shown
@@ -399,6 +452,7 @@ pub fn parse(
             }
         }
         Block::Normal | Block::Quote { .. } => {
+            b.show_pictures = true;
             let mut at = 0;
             while let Some(gt) = src[at..].find('>').filter(|i| src[at..at + i].trim().is_empty()) {
                 at += gt + 1;
@@ -459,12 +513,6 @@ pub fn parse(
                     marker = Some(m);
                 }
                 b.inline(start..end, if done { STRIKE | MUTED } else { 0 }, exists);
-            } else if let Some(target) = image_target(src) {
-                // The picture stays in place below its source.
-                if selection.is_some() {
-                    b.emit(0..end, SYNTAX);
-                }
-                line_kind = Kind::Image(target);
             } else {
                 b.inline(at..end, 0, exists);
             }
@@ -489,6 +537,9 @@ struct Builder<'a> {
     links: Vec<Link>,
     maths: Vec<(Range<usize>, Rc<Formula>, u32)>,
     cells: Vec<Range<usize>>,
+    pictures: Vec<Picture>,
+    /// Images can be shown; otherwise they are links.
+    show_pictures: bool,
     display: Option<Rc<Formula>>,
     /// Show formulas as their LaTeX, where nothing can draw them.
     raw_math: bool,
@@ -505,6 +556,8 @@ impl<'a> Builder<'a> {
             links: vec![],
             maths: vec![],
             cells: vec![],
+            pictures: vec![],
+            show_pictures: false,
             display: None,
             raw_math: false,
         }
@@ -611,6 +664,24 @@ impl<'a> Builder<'a> {
                         self.wrapped(at + n..at + n + len, n, flags, CODE, exists);
                         at + n + len + n
                     })
+                }
+                '!' if let Some(found) = embed(rest)
+                    && (!rest.starts_with("![[") || self.show_pictures && is_picture(&found.target)) =>
+                {
+                    self.emit(plain..at, flags);
+                    let token = at..at + found.len;
+                    if self.show_pictures && is_picture(&found.target) {
+                        if self.touched(&token) {
+                            self.emit(token.clone(), flags | SYNTAX);
+                        }
+                        self.pictures.push(Picture { target: found.target, size: found.size });
+                    } else {
+                        let label = at + found.label.start..at + found.label.end;
+                        let web = found.target.contains("://");
+                        let target = if web { Target::Url(found.target) } else { Target::Note(found.target) };
+                        self.link(token.clone(), label, flags | LINK, target);
+                    }
+                    Some(token.end)
                 }
                 '!' | '[' if rest.trim_start_matches('!').starts_with("[[") && !rest.starts_with("!!") => {
                     let open = at + rest.find("[[").unwrap() + 2;
@@ -788,6 +859,7 @@ impl<'a> Builder<'a> {
             links: self.links,
             maths: self.maths,
             cells: self.cells,
+            pictures: self.pictures,
             display: self.display,
             to_source: self.to_source,
             to_shown,
@@ -885,6 +957,20 @@ mod tests {
         assert_eq!(trim_cell("|    |", &(1..5)), 2..2);
         assert_eq!(trim_cell("||", &(1..1)), 1..1);
         assert_eq!(contexts("|\n|-")[0].block, Block::Normal);
+    }
+
+    #[test]
+    fn images_are_found() {
+        let line = show("![Pasted 1|293](../../Files/My%20pic(1).png)![[b.JPG|30x20]] ![](<c d.webp>)", None);
+        let found: Vec<_> = line.pictures.iter().map(|p| (p.target.as_str(), p.size)).collect();
+        let sizes = [Some((293., None)), Some((30., Some(20.))), None];
+        assert_eq!(found, [("../../Files/My%20pic(1).png", sizes[0]), ("b.JPG", sizes[1]), ("c d.webp", sizes[2])]);
+        assert_eq!(line.text, " ");
+        assert_eq!(show("- see ![](a.png) ok", None).pictures.len(), 1);
+        assert_eq!(show("![](a.png)", Some(3..3)).text, "![](a.png)");
+        let web = show("![](https://a.b/c.png) and ![x](d.mkv)", None);
+        assert_eq!((web.text.as_str(), web.pictures.len(), web.links.len()), ("https://a.b/c.png and x", 0, 2));
+        assert_eq!(show("wow! ![not [a](b.png", None).pictures.len(), 0);
     }
 
     #[test]

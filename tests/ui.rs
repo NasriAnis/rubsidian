@@ -479,6 +479,101 @@ fn pressing_shows_no_syntax_until_release() {
     assert!(edited(&mut ui).starts_with("?first"));
 }
 
+fn picture(w: u32, h: u32, color: [u8; 4]) -> image::RgbaImage {
+    image::RgbaImage::from_pixel(w, h, image::Rgba(color))
+}
+
+impl Ui {
+    fn copy_item(&mut self, item: ClipboardItem) {
+        self.cx.update(|cx| cx.write_to_clipboard(item));
+    }
+
+    fn pasted(&self, folder: &str) -> Vec<String> {
+        let files = fs::read_dir(self.dir.path().join(folder)).into_iter().flatten().flatten();
+        let mut names: Vec<_> = files.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+}
+
+#[test]
+fn relative_image_links_show() {
+    let mut ui = Ui::new(false, true);
+    let dir = ui.dir.path().to_path_buf();
+    fs::create_dir_all(dir.join("CPU/x86")).unwrap();
+    fs::create_dir_all(dir.join("Files/Attachments")).unwrap();
+    picture(500, 120, [90, 140, 200, 255]).save(dir.join("Files/Attachments/Pasted image 1.png")).unwrap();
+    picture(200, 90, [200, 120, 90, 255]).save(dir.join("Files/Attachments/b.jpeg.png")).unwrap();
+    let pair = "![](../../Files/Attachments/b.jpeg.png)";
+    let text = format!(
+        "before\n\n![Pasted image 1](../../Files/Attachments/Pasted%20image%201.png)\n\n- item {pair}{pair}\n\n![small|100](../../Files/Attachments/Pasted%20image%201.png)\nafter ![](gone.png) [n](../note.md)"
+    );
+    fs::write(dir.join("CPU/x86/T.md"), &text).unwrap();
+    fs::write(dir.join("CPU/note.md"), "# Other").unwrap();
+    ui.wait(2100);
+    ui.run(note("CPU/x86/T.md"));
+    ui.shot("dark-images");
+    ui.keys("down down");
+    ui.shot("dark-images-touched");
+    // Still found after the note moves.
+    ui.run(Cmd::Rename("CPU/x86".into()));
+    ui.keys("ctrl-a");
+    ui.type_text("Intel");
+    ui.keys("enter");
+    ui.shot("dark-images-moved");
+}
+
+#[test]
+fn images_can_be_pasted() {
+    let mut ui = Ui::new(false, true);
+    let dir = ui.dir.path().to_path_buf();
+    let png = |color| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        picture(320, 140, color).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let first = png([90, 170, 120, 255]);
+    let on_clipboard = |bytes: &Vec<u8>| ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes.clone()));
+    fs::create_dir_all(dir.join(".obsidian")).unwrap();
+    let config = r#"{"attachmentFolderPath":"Files/Attachments","useMarkdownLinks":true}"#;
+    fs::write(dir.join(".obsidian/app.json"), config).unwrap();
+    ui.run(Cmd::CreateNamed("CPU/T".into()));
+    ui.type_text("see ");
+
+    // The vault opened without that config, so wikilinks are on; the toggle switches.
+    ui.copy_item(on_clipboard(&first));
+    ui.keys("ctrl-v enter");
+    ui.wait(600);
+    let names = ui.pasted("Files/Attachments");
+    assert_eq!(names.len(), 1);
+    assert!(names[0].starts_with("Pasted image 20"), "{names:?}");
+    assert_eq!(fs::read(dir.join("Files/Attachments").join(&names[0])).unwrap(), first);
+    assert_eq!(ui.read("CPU/T.md"), format!("see ![[{}]]\n", names[0]));
+    ui.run(Cmd::ToggleImageLinks);
+    ui.shot("dark-toggle");
+    ui.keys("ctrl-a ctrl-v");
+    ui.wait(600);
+    let text = ui.read("CPU/T.md");
+    assert!(text.starts_with("![Pasted image 20") && text.contains("](../Files/Attachments/Pasted%20image%2020"), "{text}");
+    assert_eq!(ui.pasted("Files/Attachments").len(), 2);
+
+    // Image files copied in a file manager arrive as paths.
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("my chart.png");
+    fs::write(&file, &first).unwrap();
+    ui.copy_item(ClipboardItem::new_string(format!("file://{}", file.to_string_lossy().replace(' ', "%20"))));
+    ui.keys("ctrl-a ctrl-v");
+    ui.wait(600);
+    assert_eq!(ui.read("CPU/T.md"), "![my chart](../Files/Attachments/my%20chart.png)");
+    ui.keys("enter");
+    ui.shot("dark-pasted");
+    // Undo takes the link out again, and text still pastes as text.
+    ui.copy_item(ClipboardItem::new_string("/no/such.png".into()));
+    ui.keys("ctrl-a ctrl-v");
+    ui.wait(600);
+    assert_eq!(ui.read("CPU/T.md"), "/no/such.png");
+}
+
 #[test]
 fn backspace_takes_off_list_markers() {
     let mut ui = open_text("- one\n    - two\n- [ ] three");

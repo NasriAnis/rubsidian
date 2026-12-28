@@ -1,5 +1,5 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
-use crate::editor::{Editor, Event, Links, Mode, Op, TableOp, popup_shadow};
+use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, popup_shadow};
 use crate::markdown::{self, Target};
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
@@ -37,6 +37,7 @@ pub enum Cmd {
     ToggleRight,
     ToggleReading,
     ToggleTheme,
+    ToggleImageLinks,
     DailyNote,
     Rename(PathBuf),
     RenameCurrent,
@@ -77,6 +78,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Search all notes", Cmd::SearchVault),
     ("Switch between editing and reading", Cmd::ToggleReading),
     ("Switch between light and dark", Cmd::ToggleTheme),
+    ("Switch image links between wikilinks and Markdown", Cmd::ToggleImageLinks),
     ("Show or hide the left sidebar", Cmd::ToggleLeft),
     ("Show or hide the right sidebar", Cmd::ToggleRight),
     ("Go back", Cmd::Back),
@@ -114,13 +116,15 @@ pub struct Settings {
     pub active: usize,
     pub left: f32,
     pub right: f32,
+    /// How pasted images are linked. Unset, the vault decides.
+    pub image_wikilinks: Option<bool>,
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { vault: None, light: false, tabs: vec![], active: 0, left: 270., right: 270., file: None }
+        Settings { vault: None, light: false, tabs: vec![], active: 0, left: 270., right: 270., image_wikilinks: None, file: None }
     }
 }
 
@@ -142,6 +146,8 @@ impl Settings {
 struct Tab {
     id: usize,
     path: Option<PathBuf>,
+    /// `path` as its editor sees it.
+    place: Rc<RefCell<PathBuf>>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     title: Entity<Editor>,
@@ -212,6 +218,8 @@ pub struct Workspace {
     vault: Rc<RefCell<Arc<Vault>>>,
     /// Bumped by our own file changes so a scan that raced with one is discarded.
     generation: usize,
+    /// Whether pasted images become `![[wikilinks]]`.
+    image_wikilinks: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_id: usize,
@@ -302,6 +310,7 @@ impl Workspace {
             settings: settings.clone(),
             vault: Default::default(),
             generation: 0,
+            image_wikilinks: true,
             tabs: vec![],
             active: 0,
             next_id: 0,
@@ -369,6 +378,7 @@ impl Workspace {
         self.expanded.clear();
         self.generation += 1;
         self.vault.replace(Arc::new(Vault::scan(&root, None)));
+        self.image_wikilinks = self.settings.image_wikilinks.unwrap_or_else(|| self.vault().prefers_wikilinks());
         self.vault_changed(cx);
         self.active_changed(window, cx);
         self.remember();
@@ -488,9 +498,12 @@ impl Workspace {
             title
         });
         let (exists, image, complete) = (self.vault.clone(), self.vault.clone(), self.vault.clone());
+        // Relative links depend on where the note is, which changes when it is moved.
+        let place = Rc::new(RefCell::new(path.clone().unwrap_or_default()));
+        let (here, also_here) = (place.clone(), place.clone());
         let links = Links {
-            exists: Box::new(move |name| exists.borrow().resolve(name).is_some()),
-            image: Box::new(move |name| image.borrow().resolve_file(name)),
+            exists: Box::new(move |name| exists.borrow().resolve_from(&here.borrow(), name).is_some()),
+            image: Box::new(move |name| image.borrow().resolve_file(&also_here.borrow(), name)),
             complete: Box::new(move |query| {
                 let vault = complete.borrow();
                 let mut found: Vec<_> = vault
@@ -523,6 +536,7 @@ impl Workspace {
             cx.subscribe_in(&body, window, move |this, _, event, window, cx| match event {
                 Event::Changed => this.edited(id, cx),
                 Event::Open { target, new_tab } => this.follow(target.clone(), *new_tab, window, cx),
+                Event::Attach(images) => this.attach(id, images, cx),
                 Event::Menu(at) => {
                     let items = this.text_menu(cx);
                     this.open_menu(*at, items, cx);
@@ -533,6 +547,7 @@ impl Workspace {
         Some(Tab {
             id,
             path,
+            place,
             back: vec![],
             forward: vec![],
             title,
@@ -651,7 +666,13 @@ impl Workspace {
             }
             Target::Note(name) => {
                 let (note, heading) = name.split_once('#').unwrap_or((&name, ""));
-                let path = if note.is_empty() { self.current_path() } else { self.vault().resolve(note) };
+                let from = self.current_path().unwrap_or_default();
+                let path = if note.is_empty() { Some(from.clone()) } else { self.vault().resolve_from(&from, note) };
+                if path.is_none()
+                    && let Some(file) = self.vault().resolve_file(&from, &name)
+                {
+                    return cx.open_with_system(&file);
+                }
                 match path {
                     Some(path) => {
                         self.open(&path, new_tab, window, cx);
@@ -664,6 +685,39 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// Saves pasted images into the vault and links them where the caret is.
+    fn attach(&mut self, id: usize, images: &[Attachment], cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let (Some(note), body) = (tab.path.clone(), tab.body.clone()) else { return };
+        let vault = self.vault();
+        let name = chrono::Local::now().format("Pasted image %Y%m%d%H%M%S").to_string();
+        let mut added = Vec::new();
+        for image in images {
+            let path = match image {
+                Attachment::Data { ext, bytes } => vault.add_attachment(&note, &name, ext, bytes),
+                Attachment::File(file) => match file.strip_prefix(&vault.root) {
+                    // Already here: link to it where it is.
+                    Ok(path) => Ok(path.to_path_buf()),
+                    Err(_) => {
+                        let ext = file.extension().unwrap_or_default().to_string_lossy();
+                        let bytes = std::fs::read(file).map_err(Into::into);
+                        bytes.and_then(|bytes| vault.add_attachment(&note, &stem(file), &ext, &bytes))
+                    }
+                },
+            };
+            match path {
+                Ok(path) => added.push(path),
+                Err(error) => self.say(format!("Could not save the image: {error}"), cx),
+            }
+        }
+        if added.is_empty() {
+            return;
+        }
+        self.rescan(cx);
+        let links: Vec<_> = added.iter().map(|p| self.vault().image_link(&note, p, self.image_wikilinks)).collect();
+        body.update(cx, |body, cx| body.insert(&links.join("\n"), cx));
     }
 
     /// Creates (or opens) a note called `name`, which may include folders.
@@ -858,6 +912,7 @@ impl Workspace {
             for path in tab.path.iter_mut().chain(&mut tab.back).chain(&mut tab.forward) {
                 *path = moved(path);
             }
+            tab.place.replace(tab.path.clone().unwrap_or_default());
         }
         self.expanded = self.expanded.iter().map(|p| moved(p)).collect();
         self.rescan(cx);
@@ -1026,6 +1081,13 @@ impl Workspace {
                 }
                 window.refresh();
                 self.settings.save();
+            }
+            Cmd::ToggleImageLinks => {
+                self.image_wikilinks = !self.image_wikilinks;
+                self.settings.image_wikilinks = Some(self.image_wikilinks);
+                self.settings.save();
+                let example = if self.image_wikilinks { "![[image.png]]" } else { "![image](path/image.png)" };
+                self.say(format!("Pasted images are now linked as {example}"), cx);
             }
             Cmd::DailyNote if self.has_vault() => {
                 let name = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -1769,7 +1831,9 @@ impl Workspace {
         let (reading, scroll, grab) = (body.reading, body.scroll.clone(), body.grab.clone());
         let nav = |name, label, cmd, usable: bool| self.button(name, label, false, cmd, cx).when(!usable, |d| d.opacity(0.4));
         let folder = path.parent().map(|p| p.to_string_lossy().replace('/', " / ")).filter(|p| !p.is_empty());
-        let menu = Self::note_menu(path);
+        let mut menu = Self::note_menu(path);
+        let mark = if self.image_wikilinks { "check" } else { "square" };
+        menu.insert(3, (mark, "Wikilinks for images", Cmd::ToggleImageLinks));
         let (words, chars) = self.stats;
         let links = self.backlinks.len();
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });

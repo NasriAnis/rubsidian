@@ -51,6 +51,51 @@ fn link_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// `target` as seen from the folder of `from`, or nothing when it leaves the vault.
+fn beside(from: &Path, target: &str) -> Option<PathBuf> {
+    let mut path = from.parent().unwrap_or(Path::new("")).to_path_buf();
+    if target.starts_with('/') {
+        path.clear();
+    }
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if !path.pop() {
+                    return None;
+                }
+            }
+            part => path.push(part),
+        }
+    }
+    Some(path)
+}
+
+/// Undoes percent-encoding. Anything that is not valid stays as it is.
+pub fn decode(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if let (b'%', [a, b, ..]) = (first, tail)
+            && let (Some(a), Some(b)) = (hex(*a), hex(*b))
+        {
+            out.push((a * 16 + b) as u8);
+            rest = &tail[2..];
+        } else {
+            out.push(first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Encodes just what would end or confuse a Markdown link.
+fn encode(text: &str) -> String {
+    let special = |c: char| c.is_ascii_whitespace() || "%()<>#?\\\"".contains(c);
+    text.chars().map(|c| if special(c) { format!("%{:02X}", c as u32) } else { c.to_string() }).collect()
+}
+
 impl Vault {
     pub fn scan(root: &Path, previous: Option<&Vault>) -> Vault {
         let mut vault = Vault { root: root.to_path_buf(), ..Default::default() };
@@ -117,13 +162,68 @@ impl Vault {
         best.map(|(path, _)| path.clone())
     }
 
-    /// Absolute path of an embedded image, by path or by bare file name.
-    pub fn resolve_file(&self, target: &str) -> Option<PathBuf> {
-        let target = target.replace("%20", " ");
-        let found = self.files.iter().find(|f| **f == *Path::new(&target)).or_else(|| {
-            self.files.iter().find(|f| f.file_name() == Some(OsStr::new(&target)))
+    /// Finds the note a link in `from` points to. Paths may be relative, as in Markdown links.
+    pub fn resolve_from(&self, from: &Path, target: &str) -> Option<PathBuf> {
+        let plain = decode(target);
+        let name = plain.split('#').next().unwrap_or("");
+        let relative = (name.contains('/') || name.ends_with(".md")).then(|| beside(from, name)).flatten();
+        relative.and_then(|path| self.resolve(&link_path(&path))).or_else(|| self.resolve(target)).or_else(|| self.resolve(name))
+    }
+
+    /// Absolute path of the file a link in `from` points to: relative to the note, from
+    /// the top of the vault, or just by name wherever it is.
+    pub fn resolve_file(&self, from: &Path, target: &str) -> Option<PathBuf> {
+        let plain = decode(target);
+        let has = |path: &Path| self.files.binary_search_by(|f| f.as_path().cmp(path)).is_ok();
+        let paths = [Some(PathBuf::from(target)), beside(from, &plain), beside(Path::new(""), &plain)];
+        let found = paths.into_iter().flatten().find(|path| has(path)).or_else(|| {
+            let name = Path::new(&plain).file_name()?.to_string_lossy().to_lowercase();
+            let same = |f: &&PathBuf| f.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == name);
+            self.files.iter().find(same).cloned()
         })?;
         Some(self.root.join(found))
+    }
+
+    /// A setting of the vault's `.obsidian` folder, so both apps agree on where things go.
+    fn shared_setting(&self, key: &str) -> Option<serde_json::Value> {
+        let text = fs::read_to_string(self.root.join(".obsidian/app.json")).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()?.get(key).cloned()
+    }
+
+    /// Whether links to images should be wikilinks, going by the vault.
+    pub fn prefers_wikilinks(&self) -> bool {
+        self.shared_setting("useMarkdownLinks").and_then(|v| v.as_bool()) != Some(true)
+    }
+
+    /// The folder new attachments of the note `from` belong in.
+    fn attachment_folder(&self, from: &Path) -> PathBuf {
+        let setting = self.shared_setting("attachmentFolderPath");
+        let folder = setting.as_ref().and_then(|v| v.as_str()).unwrap_or("Attachments");
+        let start = if folder.starts_with('.') { from } else { Path::new("") };
+        beside(start, folder.trim_start_matches('/')).unwrap_or_default()
+    }
+
+    /// Stores a file next to the vault's other attachments. Returns its path in the vault.
+    pub fn add_attachment(&self, from: &Path, name: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let path = self.free_path(&self.attachment_folder(from), name, &format!(".{ext}"));
+        self.create_file(&path, bytes)?;
+        Ok(path)
+    }
+
+    /// What to write in the note `from` to show the image `file`. Call after a rescan.
+    pub fn image_link(&self, from: &Path, file: &Path, wikilink: bool) -> String {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if wikilink {
+            let unique = self.files.iter().filter(|f| f.file_name() == file.file_name()).count() < 2;
+            return format!("![[{}]]", if unique { name.into_owned() } else { link_path(file) });
+        }
+        let folder: Vec<_> = from.parent().into_iter().flat_map(Path::components).collect();
+        let parts: Vec<_> = file.components().collect();
+        let shared = folder.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+        let down = parts[shared..].iter().map(|part| encode(&part.as_os_str().to_string_lossy()));
+        let path: Vec<String> = folder[shared..].iter().map(|_| "..".to_string()).chain(down).collect();
+        let label = stem(file).replace(['[', ']', '|'], " ");
+        format!("![{label}]({})", path.join("/"))
     }
 
     /// Shortest link text that still resolves to `path`.
@@ -193,12 +293,16 @@ impl Vault {
     }
 
     pub fn create_note(&self, path: &Path, text: &str) -> Result<()> {
+        self.create_file(path, text.as_bytes())
+    }
+
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let full = self.root.join(path);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&full)?;
-        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        std::io::Write::write_all(&mut file, bytes)?;
         Ok(())
     }
 
@@ -372,6 +476,31 @@ mod tests {
         assert_eq!(v.backlinks(&beta).len(), 3);
         let edits = v.relink(&beta, Path::new("sub/Gamma.md"));
         assert_eq!(edits[0].1, "see [[Gamma]] and [[Gamma|x]], [[sub/Gamma#h]] not [[Other]]");
+    }
+
+    #[test]
+    fn images_resolve_and_link_both_ways() {
+        let (dir, mut v) = vault(&[
+            ("CPU/x86/a.md", ""),
+            ("CPU/b.md", ""),
+            ("Files/Attachments/My pic (1).png", ""),
+            (".obsidian/app.json", r#"{"attachmentFolderPath":"Files/Attachments","useMarkdownLinks":true}"#),
+        ]);
+        let (note, pic) = (Path::new("CPU/x86/a.md"), Path::new("Files/Attachments/My pic (1).png"));
+        let link = "../../Files/Attachments/My%20pic%20%281%29.png";
+        assert_eq!(v.image_link(note, pic, false), format!("![My pic (1)]({link})"));
+        assert_eq!(v.image_link(note, pic, true), "![[My pic (1).png]]");
+        for target in [link, "My pic (1).png", "Files/Attachments/My pic (1).png", "../moved/my%20pic%20(1).png"] {
+            assert_eq!(v.resolve_file(note, target), Some(dir.path().join(pic)), "{target}");
+        }
+        assert_eq!(v.resolve_file(note, "../../../../etc/passwd"), None);
+        assert_eq!(v.resolve_from(note, "../b.md#x"), Some("CPU/b.md".into()));
+        assert!(!v.prefers_wikilinks());
+        let added = v.add_attachment(note, "My pic (1)", "png", b"x").unwrap();
+        assert_eq!(added, Path::new("Files/Attachments/My pic (1) 1.png"));
+        v = Vault::scan(dir.path(), None);
+        assert!(v.files.contains(&added));
+        assert_eq!(decode("100% %zz %C3%A9"), "100% %zz é");
     }
 
     #[test]
