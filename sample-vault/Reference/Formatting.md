@@ -33,6 +33,21 @@ fn greet(name: &str) -> String {
 }
 ```
 
+## Math
+
+Formulas sit in the text, like $a^2+b^2=c^2$ or $\frac{n(n+1)}{2}$, or on their own:
+
+$$\int_0^{\infty} e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$
+
+$$
+|x| = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}
+$$
+
+| Function | Derivative |
+| -------- | ---------- |
+| $x^n$ | $nx^{n-1}$ |
+| $\sin x$ | $\cos x$ |
+
 ## Tables
 
 | Plant  | Sow   | Harvest   |

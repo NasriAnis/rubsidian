@@ -13,6 +13,7 @@ the look, icon and name are its own.
 - Tabs with back/forward; sessions are restored
 - Live preview: Markdown shows only where the caret is. Reading view with Ctrl+E
 - `[[links]]` with completion, tags, tasks, callouts, code, tables, images, properties
+- LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
 
 Notes save half a second after you stop typing. Deleted notes go to `.trash` in the vault.
@@ -30,9 +31,10 @@ If a note changes on disk while you edit it, the other version is kept as `<name
 
 ## Code
 
-`vault.rs` files and links, `markdown.rs` line parser, `editor.rs` text editing and painting,
+`vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `editor.rs` text editing and painting,
 `workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots.
 
 Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
+Math is laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) with the KaTeX fonts (OFL).
 Licenses sit next to the files in `assets/`.

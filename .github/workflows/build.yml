@@ -48,6 +48,7 @@ jobs:
           mkdir "$dir"
           cp README.md "$dir/"
           cp assets/fonts/Inter-LICENSE "$dir/LICENSE-Inter.txt"
+          cp assets/fonts/KaTeX-LICENSE "$dir/LICENSE-KaTeX-fonts.txt"
           cp assets/icons/LICENSE "$dir/LICENSE-Lucide.txt"
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/rubsidian.exe "$dir/"

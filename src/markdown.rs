@@ -1,25 +1,29 @@
 //! Line-oriented Markdown: turns one source line into what is displayed, plus the
 //! mapping between source and displayed byte offsets that editing needs.
+use crate::math::Formula;
 use std::ops::Range;
 use std::rc::Rc;
 
 /// Text style bits, one set per displayed byte.
 pub mod flag {
-    pub const BOLD: u16 = 1;
-    pub const ITALIC: u16 = 1 << 1;
-    pub const STRIKE: u16 = 1 << 2;
-    pub const CODE: u16 = 1 << 3;
-    pub const MARK: u16 = 1 << 4;
-    pub const LINK: u16 = 1 << 5;
-    pub const MISSING: u16 = 1 << 6;
-    pub const TAG: u16 = 1 << 7;
-    pub const SYNTAX: u16 = 1 << 8;
-    pub const MONO: u16 = 1 << 9;
-    pub const KEYWORD: u16 = 1 << 10;
-    pub const STRING: u16 = 1 << 11;
-    pub const COMMENT: u16 = 1 << 12;
-    pub const NUMBER: u16 = 1 << 13;
-    pub const MUTED: u16 = 1 << 14;
+    pub const BOLD: u32 = 1;
+    pub const ITALIC: u32 = 1 << 1;
+    pub const STRIKE: u32 = 1 << 2;
+    pub const CODE: u32 = 1 << 3;
+    pub const MARK: u32 = 1 << 4;
+    pub const LINK: u32 = 1 << 5;
+    pub const MISSING: u32 = 1 << 6;
+    pub const TAG: u32 = 1 << 7;
+    pub const SYNTAX: u32 = 1 << 8;
+    pub const MONO: u32 = 1 << 9;
+    pub const KEYWORD: u32 = 1 << 10;
+    pub const STRING: u32 = 1 << 11;
+    pub const COMMENT: u32 = 1 << 12;
+    pub const NUMBER: u32 = 1 << 13;
+    pub const MUTED: u32 = 1 << 14;
+    /// Invisible text reserving room for a formula.
+    pub const MATH: u32 = 1 << 15;
+    pub const ERROR: u32 = 1 << 16;
 }
 use flag::*;
 
@@ -31,6 +35,8 @@ pub enum Block {
     /// Displayed width of each column, in characters.
     Table { widths: Rc<Vec<usize>> },
     Quote { callout: Option<Rc<str>> },
+    /// A `$$ ... $$` formula standing on its own.
+    Math { tex: Rc<str> },
 }
 
 /// What the lines around a line say about it.
@@ -60,6 +66,7 @@ pub enum Kind {
     TableRow { header: bool },
     TableRule,
     Image(String),
+    Math,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,8 +92,12 @@ pub struct Line {
     pub marker: Option<Marker>,
     pub text: String,
     /// `(byte length, flags)` covering `text`.
-    pub runs: Vec<(usize, u16)>,
+    pub runs: Vec<(usize, u32)>,
     pub links: Vec<Link>,
+    /// Formulas within the text: the placeholder each one covers, and its style.
+    pub maths: Vec<(Range<usize>, Rc<Formula>, u32)>,
+    /// A block formula shown under the line.
+    pub display: Option<Rc<Formula>>,
     to_source: Vec<usize>,
     to_shown: Vec<usize>,
 }
@@ -166,6 +177,9 @@ pub fn contexts(text: &str) -> Vec<Context> {
         {
             end = close + 2;
             Block::Front
+        } else if let Some((tex, last)) = math_block(&lines, i) {
+            end = last + 1;
+            Block::Math { tex: tex.into() }
         } else if let Some((c, n)) = fence(line) {
             while end < lines.len() {
                 end += 1;
@@ -184,7 +198,7 @@ pub fn contexts(text: &str) -> Vec<Context> {
             for row in lines[i..end].iter().enumerate().filter(|(n, _)| *n != 1).map(|(_, l)| l) {
                 for (cell, width) in cells(row).into_iter().zip(&mut widths) {
                     let mut b = Builder::new(row, None);
-                    b.inline(cell, 0, &|_| true);
+                    b.inline(cell, MONO, &|_| true);
                     *width = (*width).max(b.text.chars().count());
                 }
             }
@@ -203,6 +217,24 @@ pub fn contexts(text: &str) -> Vec<Context> {
         i = end;
     }
     out
+}
+
+/// The formula of a `$$` block starting at line `i`, and its last line.
+fn math_block(lines: &[&str], i: usize) -> Option<(String, usize)> {
+    let first = lines[i].trim().strip_prefix("$$")?;
+    if let Some(at) = first.find("$$") {
+        return (at + 2 == first.len() && at > 0).then(|| (first[..at].to_string(), i));
+    }
+    let mut tex = first.to_string();
+    for (n, line) in lines.iter().enumerate().skip(i + 1).take(200) {
+        tex.push('\n');
+        if let Some(at) = line.find("$$") {
+            tex.push_str(&line[..at]);
+            return line[at + 2..].trim().is_empty().then_some((tex, n));
+        }
+        tex.push_str(line);
+    }
+    None
 }
 
 /// `> [!kind] Title` gives the kind and where the title starts.
@@ -225,6 +257,7 @@ pub fn headings(text: &str) -> Vec<(usize, usize, String)> {
         .filter_map(|(i, (line, _))| {
             let level = heading(line)?;
             let mut b = Builder::new(line, None);
+            b.raw_math = true;
             b.inline(level + 1..line.trim_end().len().max(level + 1), 0, &|_| true);
             Some((i, level, b.text.trim().to_string()))
         })
@@ -326,6 +359,15 @@ pub fn parse(
                 line_kind = Kind::Code;
                 b.code(lang);
             }
+        }
+        Block::Math { tex } => {
+            line_kind = Kind::Math;
+            let formula = Formula::new(tex, true);
+            if group_active || formula.is_none() {
+                b.emit(0..end, if formula.is_none() { MONO | ERROR } else { MONO });
+            }
+            let home = if group_active { ctx.group.end - 1 } else { ctx.group.start };
+            b.display = formula.filter(|_| index == home);
         }
         Block::Table { .. } if group_active => {
             b.inline(0..end, MONO, exists);
@@ -429,17 +471,31 @@ struct Builder<'a> {
     src: &'a str,
     selection: Option<Range<usize>>,
     text: String,
-    flags: Vec<u16>,
+    flags: Vec<u32>,
     to_source: Vec<usize>,
     links: Vec<Link>,
+    maths: Vec<(Range<usize>, Rc<Formula>, u32)>,
+    display: Option<Rc<Formula>>,
+    /// Show formulas as their LaTeX, where nothing can draw them.
+    raw_math: bool,
 }
 
 impl<'a> Builder<'a> {
     fn new(src: &'a str, selection: Option<Range<usize>>) -> Self {
-        Builder { src, selection, text: String::new(), flags: vec![], to_source: vec![], links: vec![] }
+        Builder {
+            src,
+            selection,
+            text: String::new(),
+            flags: vec![],
+            to_source: vec![],
+            links: vec![],
+            maths: vec![],
+            display: None,
+            raw_math: false,
+        }
     }
 
-    fn emit(&mut self, range: Range<usize>, flags: u16) {
+    fn emit(&mut self, range: Range<usize>, flags: u32) {
         for (i, c) in self.src[range.clone()].char_indices() {
             let i = range.start + i;
             if c == '\t' {
@@ -455,7 +511,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Displayed text that is not in the source; clicks on it land at `at`.
-    fn insert(&mut self, text: &str, at: usize, flags: u16) {
+    fn insert(&mut self, text: &str, at: usize, flags: u32) {
         self.text.push_str(text);
         self.flags.extend(text.bytes().map(|_| flags));
         self.to_source.extend(text.bytes().map(|_| at));
@@ -466,7 +522,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `open` + `inner` + `close`, with the delimiters hidden unless touched.
-    fn wrapped(&mut self, inner: Range<usize>, width: usize, flags: u16, add: u16, exists: &dyn Fn(&str) -> bool) {
+    fn wrapped(&mut self, inner: Range<usize>, width: usize, flags: u32, add: u32, exists: &dyn Fn(&str) -> bool) {
         let token = inner.start - width..inner.end + width;
         let shown = self.touched(&token);
         if shown {
@@ -482,7 +538,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn link(&mut self, token: Range<usize>, label: Range<usize>, flags: u16, target: Target) {
+    fn link(&mut self, token: Range<usize>, label: Range<usize>, flags: u32, target: Target) {
         let revealed = self.touched(&token);
         if revealed {
             self.emit(token.start..label.start, flags | SYNTAX);
@@ -496,7 +552,25 @@ impl<'a> Builder<'a> {
         self.links.push(Link { shown, target, revealed });
     }
 
-    fn inline(&mut self, range: Range<usize>, flags: u16, exists: &dyn Fn(&str) -> bool) {
+    /// `$tex$`, or `$$tex$$` when `width` is 2.
+    fn math(&mut self, inner: Range<usize>, width: usize, flags: u32) {
+        let token = inner.start - width..inner.end + width;
+        let formula = Formula::new(&self.src[inner.clone()], width == 2);
+        if self.raw_math {
+            self.emit(inner, flags);
+        } else if self.touched(&token) || formula.is_none() {
+            let look = if formula.is_none() { ERROR } else { 0 };
+            self.emit(token.start..inner.start, flags | MONO | SYNTAX);
+            self.emit(inner.clone(), flags | MONO | look);
+            self.emit(inner.end..token.end, flags | MONO | SYNTAX);
+        } else if let Some(formula) = formula {
+            let start = self.text.len();
+            self.insert(&formula.placeholder(flags & MONO != 0), token.start, flags & MONO | MATH);
+            self.maths.push((start..self.text.len(), formula, flags));
+        }
+    }
+
+    fn inline(&mut self, range: Range<usize>, flags: u32, exists: &dyn Fn(&str) -> bool) {
         let src = self.src;
         let end = range.end;
         let mut at = range.start;
@@ -572,6 +646,14 @@ impl<'a> Builder<'a> {
                     close.filter(|len| !(c == '_' && word(rest[width + len + width..].chars().next()))).map(|len| {
                         self.emit(plain..at, flags);
                         self.wrapped(at + width..at + width + len, width, flags, add, exists);
+                        at + width + len + width
+                    })
+                }
+                '$' => {
+                    let width = 1 + rest[1..].starts_with('$') as usize;
+                    math_end(&rest[width..], width).map(|len| {
+                        self.emit(plain..at, flags);
+                        self.math(at + width..at + width + len, width, flags);
                         at + width + len + width
                     })
                 }
@@ -672,15 +754,51 @@ impl<'a> Builder<'a> {
                 to_shown[i] = to_shown[i + 1];
             }
         }
-        let mut runs: Vec<(usize, u16)> = Vec::new();
+        let mut runs: Vec<(usize, u32)> = Vec::new();
         for flags in &self.flags {
             match runs.last_mut() {
                 Some((len, f)) if f == flags => *len += 1,
                 _ => runs.push((1, *flags)),
             }
         }
-        Line { kind, quote, level, marker, text: self.text, runs, links: self.links, to_source: self.to_source, to_shown }
+        Line {
+            kind,
+            quote,
+            level,
+            marker,
+            text: self.text,
+            runs,
+            links: self.links,
+            maths: self.maths,
+            display: self.display,
+            to_source: self.to_source,
+            to_shown,
+        }
     }
+}
+
+/// Length of the formula that `s` starts with. A single `$` only counts when it hugs
+/// its content, so prices like "$5 and $10" stay text.
+fn math_end(s: &str, width: usize) -> Option<usize> {
+    if width == 2 {
+        return s.find("$$").filter(|len| !s[..*len].trim().is_empty());
+    }
+    if s.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '$' if !escaped => {
+                let fits = i > 0
+                    && !s[..i].ends_with(char::is_whitespace)
+                    && !s[i + 1..].starts_with(|c: char| c.is_ascii_digit());
+                return fits.then_some(i);
+            }
+            _ => escaped = c == '\\' && !escaped,
+        }
+    }
+    None
 }
 
 /// Offset in `s` of the delimiter that closes an emphasis run.
@@ -738,6 +856,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn math_is_found_and_revealed() {
+        let line = show("if $x_1$ and **$T$-periodic**, $5 or $10", None);
+        assert_eq!(line.maths.len(), 2);
+        assert!(line.text.ends_with("-periodic, $5 or $10"));
+        assert_eq!(show("if $x_1$ ok", Some(5..5)).text, "if $x_1$ ok");
+        assert_eq!(show(r"bad $\frac{$ ok", None).text, r"bad $\frac{$ ok");
+        assert_eq!(show(r"\$5$ `$x$`", None).maths.len(), 0);
+        let ctx = contexts("$$a$$\n$$\nx\n+y\n$$\n$$a$$ and $$b$$\n$$\nopen");
+        assert_eq!(ctx[0].block, Block::Math { tex: "a".into() });
+        assert_eq!(ctx[1].group, 1..5);
+        assert_eq!(ctx[5].block, Block::Normal);
+        assert_eq!(ctx[6].block, Block::Normal);
+        assert_eq!(headings("# On $x^2$")[0].2, "On x^2");
     }
 
     #[test]

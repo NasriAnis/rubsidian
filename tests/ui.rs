@@ -261,3 +261,39 @@ fn long_notes_stay_responsive() {
     println!("per key in a 6000 line note: {each:?}");
     assert!(each < Duration::from_millis(250), "{each:?}");
 }
+
+#[test]
+fn math_can_be_edited_in_place() {
+    let mut ui = Ui::new(false, true);
+    ui.run(Cmd::CreateNamed("Math".into()));
+    ui.type_text("so $x^2$ ok");
+    ui.keys("enter");
+    ui.type_text("$$\\frac{1}{2}$$");
+    ui.shot("dark-math-active");
+    ui.keys("up home");
+    // Three characters in, the caret touches the formula and walks through its source.
+    ui.keys("right right right right right");
+    ui.type_text("y");
+    ui.wait(600);
+    assert_eq!(ui.read("Math.md"), "so $xy^2$ ok\n$$\\frac{1}{2}$$");
+}
+
+/// `NOTES=<dir> SHOTS=<dir>` renders every note in a folder, a screenful at a time.
+#[test]
+fn renders_given_notes() {
+    let Some(dir) = std::env::var_os("NOTES").map(PathBuf::from) else { return };
+    let mut ui = Ui::new(false, true);
+    copy(&dir, &ui.dir.path().join("Given"));
+    ui.wait(2100);
+    let mut notes: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    notes.sort();
+    for name in notes {
+        ui.run(Cmd::OpenNote(Path::new("Given").join(&name)));
+        ui.run(Cmd::ToggleReading);
+        for page in 0..3 {
+            ui.shot(&format!("given-{}-{page}", name.to_string_lossy()));
+            ui.keys("pagedown");
+        }
+        ui.run(Cmd::ToggleReading);
+    }
+}

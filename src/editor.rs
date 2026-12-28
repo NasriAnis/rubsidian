@@ -144,56 +144,128 @@ struct Suggest {
     selected: usize,
 }
 
+/// One line on screen; a long source line wraps into several.
+struct Visual {
+    /// Displayed bytes on it.
+    range: Range<usize>,
+    text: ShapedLine,
+    top: Pixels,
+    /// Tall formulas push the text down from `top`.
+    shift: Pixels,
+}
+
 /// One laid-out source line.
 struct Row {
     line: markdown::Line,
-    shaped: WrappedLine,
-    segments: Vec<Range<usize>>,
+    /// The whole line, unwrapped: the source of horizontal positions.
+    layout: ShapedLine,
+    visuals: Vec<Visual>,
+    font_size: Pixels,
     x: Pixels,
     above: Pixels,
     line_height: Pixels,
     height: Pixels,
     image: Option<(PathBuf, Size<Pixels>)>,
+    /// Font size of the block formula, reduced when it would not fit.
+    display: Option<Pixels>,
 }
 
 impl Row {
+    /// Shapes `line`, wrapping it at `wrap`.
+    fn new(line: markdown::Line, font_size: Pixels, line_height: Pixels, runs: &[TextRun], wrap: Option<Pixels>, window: &Window) -> Row {
+        let text: SharedString = line.text.clone().into();
+        let mut rest = window.text_system().shape_line(text.clone(), font_size, runs, None);
+        let layout = rest.clone();
+        let wrapped = wrap.and_then(|_| window.text_system().shape_text(text, font_size, runs, wrap, None).ok());
+        let mut ends = Vec::new();
+        if let Some(shaped) = wrapped.as_ref().and_then(|lines| lines.first()) {
+            for at in shaped.wrap_boundaries() {
+                ends.push(shaped.runs()[at.run_ix].glyphs[at.glyph_ix].index);
+            }
+        }
+        ends.push(line.text.len());
+        let baseline = (line_height - layout.ascent - layout.descent) / 2. + layout.ascent;
+        let (mut visuals, mut start, mut top) = (Vec::new(), 0, px(0.));
+        for (i, end) in ends.iter().copied().enumerate() {
+            let text = if i + 1 < ends.len() {
+                let (head, tail) = rest.split_at(end - start);
+                rest = tail;
+                head
+            } else {
+                std::mem::take(&mut rest)
+            };
+            let (mut shift, mut below) = (px(0.), px(0.));
+            for (_, formula, _) in line.maths.iter().filter(|m| (start..end).contains(&m.0.start)) {
+                shift = shift.max(formula.ascent(font_size) + px(3.) - baseline);
+                below = below.max(formula.descent(font_size) + px(3.) - (line_height - baseline));
+            }
+            visuals.push(Visual { range: start..end, text, top, shift });
+            top += line_height + shift + below;
+            start = end;
+        }
+        Row {
+            line,
+            layout,
+            visuals,
+            font_size,
+            x: px(0.),
+            above: px(0.),
+            line_height,
+            height: top,
+            image: None,
+            display: None,
+        }
+    }
+
+    /// Distance from the top of a line of text to its baseline.
+    fn baseline(&self) -> Pixels {
+        (self.line_height - self.layout.ascent - self.layout.descent) / 2. + self.layout.ascent
+    }
+
     /// Rectangles covering displayed bytes `range`, relative to the row's text origin.
     fn rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
-        let layout = &self.shaped.unwrapped_layout;
         let mut rects = Vec::new();
-        for (i, segment) in self.segments.iter().enumerate() {
-            let (start, end) = (range.start.max(segment.start), range.end.min(segment.end));
+        for visual in &self.visuals {
+            let (start, end) = (range.start.max(visual.range.start), range.end.min(visual.range.end));
             if start < end {
-                let base = layout.x_for_index(segment.start);
-                let (from, to) = (layout.x_for_index(start) - base, layout.x_for_index(end) - base);
-                rects.push(Bounds::new(point(from, self.line_height * i as f32), size(to - from, self.line_height)));
+                let base = self.layout.x_for_index(visual.range.start);
+                let (from, to) = (self.layout.x_for_index(start) - base, self.layout.x_for_index(end) - base);
+                rects.push(Bounds::new(point(from, visual.top + visual.shift), size(to - from, self.line_height)));
             }
         }
         rects
     }
 
-    fn caret(&self, source: usize) -> Point<Pixels> {
-        // At a soft wrap the caret belongs to the start of the lower line.
+    /// The visual line showing `source`; a soft wrap belongs to the lower line.
+    fn visual_of(&self, source: usize) -> usize {
         let shown = self.line.to_shown(source);
-        let row = self.segments.iter().rposition(|s| s.start <= shown).unwrap_or(0);
-        let layout = &self.shaped.unwrapped_layout;
-        let x = layout.x_for_index(shown) - layout.x_for_index(self.segments[row].start);
-        point(x, self.line_height * row as f32)
+        self.visuals.iter().rposition(|v| v.range.start <= shown).unwrap_or(0)
     }
 
-    fn text_height(&self) -> Pixels {
-        self.line_height * self.segments.len() as f32
+    fn caret(&self, source: usize) -> Point<Pixels> {
+        let visual = &self.visuals[self.visual_of(source)];
+        let x = self.layout.x_for_index(self.line.to_shown(source)) - self.layout.x_for_index(visual.range.start);
+        point(x, visual.top + visual.shift)
     }
 
     /// Source offset nearest to a position relative to the row's text origin.
     fn hit(&self, at: Point<Pixels>) -> usize {
-        self.line.to_source(self.shown_at(at))
+        let visual = self.visuals.iter().rposition(|v| v.top <= at.y).unwrap_or(0);
+        self.hit_visual(visual, at.x)
     }
 
-    fn shown_at(&self, at: Point<Pixels>) -> usize {
-        let y = at.y.max(px(0.)).min(self.text_height() - px(1.));
-        let x = at.x.max(px(0.));
-        self.shaped.closest_index_for_position(point(x, y), self.line_height).unwrap_or_else(|i| i)
+    fn hit_visual(&self, visual: usize, x: Pixels) -> usize {
+        let range = &self.visuals[visual].range;
+        let base = self.layout.x_for_index(range.start);
+        let found = self.layout.closest_index_for_x(base + x.max(px(0.)));
+        // The very end of a wrapped line is the start of the next one.
+        let last = if visual + 1 < self.visuals.len() {
+            let text = &self.line.text[range.clone()];
+            range.start + text.char_indices().next_back().map_or(0, |(i, _)| i)
+        } else {
+            range.end
+        };
+        self.line.to_source(found.clamp(range.start, last))
     }
 }
 
@@ -592,20 +664,20 @@ impl Editor {
                 let caret = self.caret_bounds(head);
                 let x = *self.goal_x.get_or_insert(caret.origin.x);
                 let page = self.scroll.bounds().size.height * 0.85;
-                let row = &self.rows[line];
-                let text_top = self.tops[line] + row.above;
-                let (up, down) = (caret.top() - px(4.), caret.bottom() + px(4.));
+                let start = self.starts[line];
+                let visual = self.rows[line].visual_of(head - start);
+                let land = |line: usize, visual: usize| {
+                    let row = &self.rows[line];
+                    self.boundary(self.starts[line] + row.hit_visual(visual, x - row.x))
+                };
                 // Arrow keys go by visual line, so padding between rows cannot trap the caret.
                 match to {
-                    Move::Up if up >= text_top => self.offset_in_row(line, point(x, up)),
+                    Move::Up if visual > 0 => land(line, visual - 1),
                     Move::Up if line == 0 => 0,
-                    Move::Up => {
-                        let bottom = self.tops[line - 1] + self.rows[line - 1].above + self.rows[line - 1].text_height();
-                        self.offset_in_row(line - 1, point(x, bottom - px(2.)))
-                    }
-                    Move::Down if down < text_top + row.text_height() => self.offset_in_row(line, point(x, down)),
+                    Move::Up => land(line - 1, self.rows[line - 1].visuals.len() - 1),
+                    Move::Down if visual + 1 < self.rows[line].visuals.len() => land(line, visual + 1),
                     Move::Down if line + 1 == self.rows.len() => self.text.len(),
-                    Move::Down => self.offset_in_row(line + 1, point(x, self.tops[line + 1] + self.rows[line + 1].above)),
+                    Move::Down => land(line + 1, 0),
                     Move::PageUp if caret.top() < page => 0,
                     Move::PageUp => self.offset_in_row(self.row_at(caret.top() - page), point(x, caret.top() - page)),
                     _ => self.offset_in_row(self.row_at(caret.bottom() + page), point(x, caret.bottom() + page)),
@@ -923,6 +995,7 @@ impl Editor {
                 (above, below) = (px(4.), px(4.));
             }
             Kind::TableRule => line_height = px(1.),
+            Kind::Math => (font_size, line_height) = (px(14.), px(22.)),
             _ => {}
         }
         if let Block::Quote { callout } = &ctx.block {
@@ -937,38 +1010,32 @@ impl Editor {
             below += px(3.);
         }
         let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
-        let shaped = window
-            .text_system()
-            .shape_text(
-                line.text.clone().into(),
-                font_size,
-                &runs,
-                wrap.then(|| (width - x - px(if line.kind == Kind::Code { 16. } else { 0. })).max(px(40.))),
-                None,
-            )
-            .ok()
-            .and_then(|lines| lines.into_iter().next())
-            .unwrap_or_default();
-        let mut segments = Vec::new();
-        let mut from = 0;
-        for boundary in shaped.wrap_boundaries() {
-            let to = shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
-            segments.push(from..to);
-            from = to;
+        let wrap = wrap.then(|| (width - x - px(if line.kind == Kind::Code { 16. } else { 0. })).max(px(40.)));
+        let mut row = Row::new(line, font_size, line_height, &runs, wrap, window);
+        row.x = x;
+        row.above = above;
+        row.height += above + below;
+        if row.line.kind == Kind::Math {
+            if row.line.text.is_empty() {
+                row.height = px(0.);
+            }
+            if let Some(formula) = &row.line.display {
+                let full = px(17.);
+                let size = full * (width / formula.width(full).max(px(1.))).min(1.);
+                row.height += formula.ascent(size) + formula.descent(size) + px(24.);
+                row.display = Some(size);
+            }
         }
-        segments.push(from..line.text.len());
-        let mut height = above + line_height * segments.len() as f32 + below;
-        let mut image = None;
-        if let Kind::Image(target) = &line.kind {
+        if let Kind::Image(target) = &row.line.kind {
             let path = self.links.as_ref().and_then(|links| (links.image)(target));
             if let Some((path, (w, h))) = path.and_then(|p| Some((p.clone(), image::image_dimensions(p).ok()?))) {
                 let shown = width.min(px(w as f32));
                 let shown = size(shown, shown * (h as f32 / w.max(1) as f32));
-                height = shown.height + px(16.);
-                image = Some((path, shown));
+                row.height = shown.height + px(16.);
+                row.image = Some((path, shown));
             }
         }
-        Row { line, shaped, segments, x, above, line_height, height, image }
+        row
     }
 
     fn field_layout(&mut self, window: &mut Window, cx: &App) -> Pixels {
@@ -986,12 +1053,13 @@ impl Editor {
             underline: None,
             strikethrough: None,
         };
-        let shaped = window.text_system().shape_text(shown.clone().into(), font_size, &[run], None, None);
-        let shaped = shaped.ok().and_then(|lines| lines.into_iter().next()).unwrap_or_default();
-        let line = markdown::plain(&self.text);
-        let segments = vec![0..self.text.len()];
-        let row = Row { line, shaped, segments, x: px(0.), above: px(0.), line_height, height: line_height, image: None };
-        self.rows = vec![Rc::new(row)];
+        // The placeholder is painted like text but holds no positions.
+        let mut line = markdown::plain(&shown);
+        if empty {
+            line = markdown::plain("");
+            line.text = shown;
+        }
+        self.rows = vec![Rc::new(Row::new(line, font_size, line_height, &[run], None, window))];
         self.tops = vec![px(0.)];
         line_height
     }
@@ -1016,8 +1084,8 @@ impl Editor {
     }
 }
 
-fn text_run(len: usize, flags: u16, kind: &Kind, theme: &Theme) -> TextRun {
-    let has = |f: u16| flags & f != 0;
+fn text_run(len: usize, flags: u32, kind: &Kind, theme: &Theme) -> TextRun {
+    let has = |f: u32| flags & f != 0;
     let mono = has(flag::MONO | flag::CODE);
     let mut font = font(if mono { theme.mono.clone() } else { UI_FONT.into() });
     if has(flag::BOLD) {
@@ -1026,10 +1094,14 @@ fn text_run(len: usize, flags: u16, kind: &Kind, theme: &Theme) -> TextRun {
     if has(flag::ITALIC) {
         font.style = FontStyle::Italic;
     }
-    let color = if has(flag::SYNTAX | flag::COMMENT) {
+    let color = if has(flag::MATH) {
+        transparent_black()
+    } else if has(flag::SYNTAX | flag::COMMENT) {
         theme.faint
     } else if has(flag::LINK | flag::TAG) {
         if has(flag::MISSING) { theme.accent.opacity(0.6) } else { theme.accent }
+    } else if has(flag::ERROR) {
+        theme.danger
     } else if has(flag::KEYWORD) {
         theme.accent
     } else if has(flag::STRING) {
@@ -1425,7 +1497,30 @@ impl Element for Surface {
                         window.paint_quad(fill(tail, theme.selection));
                     }
                 }
-                row.shaped.paint(text_origin, row.line_height, TextAlign::Left, None, window, cx).ok();
+                for visual in &row.visuals {
+                    let at = text_origin + point(px(0.), visual.top + visual.shift);
+                    visual.text.paint(at, row.line_height, TextAlign::Left, None, window, cx).ok();
+                }
+                for (shown, formula, flags) in &row.line.maths {
+                    let Some(room) = row.rects(shown.clone()).into_iter().next() else { continue };
+                    // Shrink what is wider than the whole note; otherwise split the rounding error.
+                    let width = formula.width(row.font_size);
+                    let font_size = row.font_size * (room.size.width / width.max(px(1.)) + 0.05).min(1.);
+                    let slack = (room.size.width - formula.width(font_size)).max(px(0.)) / 2.;
+                    let slack = if flags & flag::MONO != 0 { px(0.) } else { slack };
+                    let color = match flags {
+                        f if f & (flag::LINK | flag::TAG) != 0 => theme.accent,
+                        f if f & flag::MUTED != 0 => theme.muted,
+                        _ => theme.text,
+                    };
+                    let at = text_origin + room.origin + point(slack, row.baseline());
+                    formula.paint(at, font_size, color, window, cx);
+                }
+                if let (Some(formula), Some(font_size)) = (&row.line.display, row.display) {
+                    let x = (bounds.size.width - formula.width(font_size)).max(px(0.)) / 2.;
+                    let y = row.height - px(12.) - formula.descent(font_size);
+                    formula.paint(row_bounds.origin + point(x, y), font_size, theme.text, window, cx);
+                }
             }
             for image in &mut prepared.images {
                 image.paint(window, cx);
@@ -1539,11 +1634,13 @@ fn paint_backdrop(
                 window.paint_quad(fill(line(px(depth as f32 * 18.), px(0.), px(3.), bounds.size.height), theme.accent));
             }
         }
-        Block::Normal => {}
+        Block::Normal | Block::Math { .. } => {}
     }
     if row.line.kind == Kind::Rule {
         window.paint_quad(fill(line(px(0.), bounds.size.height / 2., bounds.size.width, px(1.)), theme.border));
     }
+    // Bullets line up with the first line of text, which a tall formula may push down.
+    let text_top = row.above + row.visuals[0].shift;
     let base = row.x - px(26.);
     for level in 0..if row.line.marker.is_some() { row.line.level } else { 0 } {
         let guide = line(px(level as f32 * 26. + 9.), px(0.), px(1.), bounds.size.height);
@@ -1551,17 +1648,17 @@ fn paint_backdrop(
     }
     match &row.line.marker {
         Some(Marker::Bullet) => {
-            let dot = line(base + px(7.), row.above + row.line_height / 2. - px(2.5), px(5.), px(5.));
+            let dot = line(base + px(7.), text_top + row.line_height / 2. - px(2.5), px(5.), px(5.));
             window.paint_quad(fill(dot, theme.muted).corner_radii(px(2.5)));
         }
         Some(Marker::Number(number)) => {
             let run = text_run(number.len(), flag::MUTED, &Kind::Text, theme);
             let label = window.text_system().shape_line(number.clone().into(), px(16.), &[run], None);
-            let at = bounds.origin + point(row.x - px(7.) - label.width(), row.above);
+            let at = bounds.origin + point(row.x - px(7.) - label.width(), text_top);
             label.paint(at, row.line_height, TextAlign::Left, None, window, cx).ok();
         }
         Some(Marker::Task(done, _)) => {
-            let at = line(base + px(1.), row.above + (row.line_height - px(16.)) / 2., px(16.), px(16.));
+            let at = line(base + px(1.), text_top + (row.line_height - px(16.)) / 2., px(16.), px(16.));
             if *done {
                 window.paint_quad(fill(at, theme.accent).corner_radii(px(4.)));
                 let tick = Bounds::new(at.origin + point(px(2.), px(2.)), size(px(12.), px(12.)));
