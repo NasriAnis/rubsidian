@@ -1,0 +1,38 @@
+# Rubsidian
+
+A small, native Markdown vault editor written in Rust on [gpui](https://crates.io/crates/gpui).
+The workflow is the one Obsidian users know (a folder of Markdown files, wikilinks, live preview);
+the look, icon and name are its own.
+
+    cargo run --release                 # reopens the last vault
+    cargo run --release -- ~/my-vault   # opens a folder
+
+## What it does
+
+- File tree with folders, drag to move, right-click menu, inline rename (links follow)
+- Tabs with back/forward; sessions are restored
+- Live preview: Markdown shows only where the caret is. Reading view with Ctrl+E
+- `[[links]]` with completion, tags, tasks, callouts, code, tables, images, properties
+- Backlinks, outline, search, quick open, command palette, daily note, light and dark
+
+Notes save half a second after you stop typing. Deleted notes go to `.trash` in the vault.
+If a note changes on disk while you edit it, the other version is kept as `<name> (conflict).md`.
+
+| Keys | |
+| --- | --- |
+| Ctrl+O / Ctrl+P | Open a note / run a command |
+| Ctrl+N / Ctrl+T / Ctrl+W | New note / new tab / close tab |
+| Ctrl+Shift+F | Search all notes |
+| Ctrl+E | Edit or read |
+| Ctrl+B / Ctrl+I / Ctrl+L | Bold / italic / toggle task |
+| Alt+Left / Alt+Right | Back / forward |
+| F2 | Rename |
+
+## Code
+
+`vault.rs` files and links, `markdown.rs` line parser, `editor.rs` text editing and painting,
+`workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
+also saves screenshots.
+
+Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
+Licenses sit next to the files in `assets/`.

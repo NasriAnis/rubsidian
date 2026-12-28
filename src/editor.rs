@@ -1,0 +1,1576 @@
+//! A text editor entity. `Mode::Document` is the live-preview Markdown editor,
+//! `Mode::Field` a single-line input used for titles, search and pickers.
+use crate::markdown::{self, Block, Context as LineContext, Kind, Marker, Target, flag};
+use crate::theme::{Theme, UI_FONT};
+use gpui::{prelude::*, *};
+use crate::ui::{Grab, bind};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Move {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Op {
+    Go(Move),
+    Select(Move),
+    Erase(Move),
+    SelectAll,
+    Newline,
+    Indent,
+    Outdent,
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Redo,
+    Bold,
+    Italic,
+    ToggleTask,
+    Cancel,
+}
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = editor, no_json)]
+pub struct Edit(pub Op);
+
+pub fn bind_keys(cx: &mut App) {
+    use Move::*;
+    use Op::*;
+    let mut keys = Vec::new();
+    for (key, to) in [
+        ("left", Left),
+        ("right", Right),
+        ("up", Up),
+        ("down", Down),
+        ("pageup", PageUp),
+        ("pagedown", PageDown),
+        ("home", Home),
+        ("end", End),
+        ("secondary-left", WordLeft),
+        ("secondary-right", WordRight),
+        ("secondary-home", Top),
+        ("secondary-end", Bottom),
+    ] {
+        keys.push((key.to_string(), Go(to)));
+        let shifted = match key.strip_prefix("secondary-") {
+            Some(key) => format!("secondary-shift-{key}"),
+            None => format!("shift-{key}"),
+        };
+        keys.push((shifted, Select(to)));
+    }
+    for (key, op) in [
+        ("backspace", Erase(Left)),
+        ("shift-backspace", Erase(Left)),
+        ("delete", Erase(Right)),
+        ("secondary-backspace", Erase(WordLeft)),
+        ("secondary-delete", Erase(WordRight)),
+        ("secondary-a", SelectAll),
+        ("enter", Newline),
+        ("shift-enter", Newline),
+        ("tab", Indent),
+        ("shift-tab", Outdent),
+        ("secondary-c", Copy),
+        ("secondary-x", Cut),
+        ("secondary-v", Paste),
+        ("secondary-z", Undo),
+        ("secondary-shift-z", Redo),
+        ("secondary-y", Redo),
+        ("secondary-b", Bold),
+        ("secondary-i", Italic),
+        ("secondary-l", ToggleTask),
+        ("escape", Cancel),
+    ] {
+        keys.push((key.to_string(), op));
+    }
+    let keys: Vec<_> = keys.iter().map(|(key, op)| bind(key, Edit(*op), "Editor", cx)).collect();
+    cx.bind_keys(keys);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Document,
+    Field,
+}
+
+pub enum Event {
+    Changed,
+    Submit,
+    Cancel,
+    Previous,
+    Next,
+    Blur,
+    Open { target: Target, new_tab: bool },
+}
+
+/// What the document needs to know about the vault around it.
+pub struct Links {
+    pub exists: Box<dyn Fn(&str) -> bool>,
+    pub image: Box<dyn Fn(&str) -> Option<PathBuf>>,
+    pub complete: Box<dyn Fn(&str) -> Vec<String>>,
+}
+
+struct Change {
+    at: usize,
+    old: String,
+    new: String,
+    before: Range<usize>,
+    typing: bool,
+}
+
+struct Suggest {
+    /// Where the text after `[[` starts.
+    from: usize,
+    items: Vec<String>,
+    selected: usize,
+}
+
+/// One laid-out source line.
+struct Row {
+    line: markdown::Line,
+    shaped: WrappedLine,
+    segments: Vec<Range<usize>>,
+    x: Pixels,
+    above: Pixels,
+    line_height: Pixels,
+    height: Pixels,
+    image: Option<(PathBuf, Size<Pixels>)>,
+}
+
+impl Row {
+    /// Rectangles covering displayed bytes `range`, relative to the row's text origin.
+    fn rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        let layout = &self.shaped.unwrapped_layout;
+        let mut rects = Vec::new();
+        for (i, segment) in self.segments.iter().enumerate() {
+            let (start, end) = (range.start.max(segment.start), range.end.min(segment.end));
+            if start < end {
+                let base = layout.x_for_index(segment.start);
+                let (from, to) = (layout.x_for_index(start) - base, layout.x_for_index(end) - base);
+                rects.push(Bounds::new(point(from, self.line_height * i as f32), size(to - from, self.line_height)));
+            }
+        }
+        rects
+    }
+
+    fn caret(&self, source: usize) -> Point<Pixels> {
+        // At a soft wrap the caret belongs to the start of the lower line.
+        let shown = self.line.to_shown(source);
+        let row = self.segments.iter().rposition(|s| s.start <= shown).unwrap_or(0);
+        let layout = &self.shaped.unwrapped_layout;
+        let x = layout.x_for_index(shown) - layout.x_for_index(self.segments[row].start);
+        point(x, self.line_height * row as f32)
+    }
+
+    fn text_height(&self) -> Pixels {
+        self.line_height * self.segments.len() as f32
+    }
+
+    /// Source offset nearest to a position relative to the row's text origin.
+    fn hit(&self, at: Point<Pixels>) -> usize {
+        self.line.to_source(self.shown_at(at))
+    }
+
+    fn shown_at(&self, at: Point<Pixels>) -> usize {
+        let y = at.y.max(px(0.)).min(self.text_height() - px(1.));
+        let x = at.x.max(px(0.));
+        self.shaped.closest_index_for_position(point(x, y), self.line_height).unwrap_or_else(|i| i)
+    }
+}
+
+pub struct Editor {
+    pub focus: FocusHandle,
+    pub mode: Mode,
+    pub placeholder: SharedString,
+    /// Reading view: nothing is editable and no Markdown syntax shows.
+    pub reading: bool,
+    pub scroll: ScrollHandle,
+    /// Where the scrollbar thumb was grabbed, while it is dragged.
+    pub grab: Grab,
+    pub links: Option<Rc<Links>>,
+    text: String,
+    starts: Vec<usize>,
+    contexts: Vec<LineContext>,
+    selected: Range<usize>,
+    reversed: bool,
+    marked: Option<Range<usize>>,
+    goal_x: Option<Pixels>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+    suggest: Option<Suggest>,
+    rows: Vec<Rc<Row>>,
+    tops: Vec<Pixels>,
+    cache: HashMap<u64, Rc<Row>>,
+    width: Pixels,
+    bounds: Bounds<Pixels>,
+    reveal: Option<usize>,
+    dragging: bool,
+    pressed_link: Option<(Target, bool)>,
+    caret_on: bool,
+    blink: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<Event> for Editor {}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Editor {
+    pub fn new(mode: Mode, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        let subscriptions = vec![
+            cx.on_focus(&focus, window, |this, _, cx| this.wake_caret(cx)),
+            cx.on_blur(&focus, window, |this, _, cx| {
+                this.blink = None;
+                this.suggest = None;
+                this.dragging = false;
+                cx.emit(Event::Blur);
+                cx.notify();
+            }),
+        ];
+        let mut editor = Editor {
+            focus,
+            mode,
+            placeholder: "".into(),
+            reading: false,
+            scroll: ScrollHandle::new(),
+            grab: Grab::default(),
+            links: None,
+            text: String::new(),
+            starts: vec![0],
+            contexts: vec![],
+            selected: 0..0,
+            reversed: false,
+            marked: None,
+            goal_x: None,
+            undo: vec![],
+            redo: vec![],
+            suggest: None,
+            rows: vec![],
+            tops: vec![],
+            cache: HashMap::new(),
+            width: px(0.),
+            bounds: Bounds::default(),
+            reveal: None,
+            dragging: false,
+            pressed_link: None,
+            caret_on: true,
+            blink: None,
+            _subscriptions: subscriptions,
+        };
+        editor.set_text(text, cx);
+        editor
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Replaces everything, for loading. Clears history and does not emit `Changed`.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.text = text.to_string();
+        self.undo.clear();
+        self.redo.clear();
+        self.marked = None;
+        self.suggest = None;
+        let keep = self.boundary(self.selected.end);
+        self.selected = keep..keep;
+        self.reparse();
+        cx.notify();
+    }
+
+    fn reparse(&mut self) {
+        self.starts = markdown::line_starts(&self.text);
+        self.contexts = match self.mode {
+            Mode::Document => markdown::contexts(&self.text),
+            Mode::Field => vec![],
+        };
+    }
+
+    /// Forget cached layouts, after the theme or the vault changed.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.cache.clear();
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = 0..self.text.len();
+        self.reversed = false;
+        cx.notify();
+    }
+
+    pub fn jump(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = self.boundary(offset);
+        self.selected = offset..offset;
+        self.reveal = Some(offset);
+        cx.notify();
+    }
+
+    pub fn jump_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let start = self.starts.get(line).copied().unwrap_or(0);
+        let end = self.line_end(line.min(self.starts.len() - 1));
+        self.jump(end.max(start), cx);
+    }
+
+    fn boundary(&self, offset: usize) -> usize {
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
+    fn head(&self) -> usize {
+        if self.reversed { self.selected.start } else { self.selected.end }
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        self.starts.partition_point(|s| *s <= offset).saturating_sub(1)
+    }
+
+    fn line_end(&self, line: usize) -> usize {
+        self.starts.get(line + 1).map_or(self.text.len(), |next| next - 1)
+    }
+
+    fn line_text(&self, line: usize) -> &str {
+        &self.text[self.starts[line]..self.line_end(line)]
+    }
+
+    fn wake_caret(&mut self, cx: &mut Context<Self>) {
+        self.caret_on = true;
+        self.blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(550)).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.caret_on = !this.caret_on;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // ---- editing ----------------------------------------------------------
+
+    fn set_head(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        let offset = self.boundary(offset);
+        let anchor = if self.reversed { self.selected.end } else { self.selected.start };
+        let anchor = if extend { anchor } else { offset };
+        self.selected = anchor.min(offset)..anchor.max(offset);
+        self.reversed = offset < anchor;
+        self.reveal = Some(offset);
+        self.update_suggestions();
+        self.wake_caret(cx);
+        cx.notify();
+    }
+
+    fn replace(&mut self, range: Range<usize>, new: &str, typing: bool, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
+        let new = match self.mode {
+            Mode::Field => new.replace(['\n', '\r'], " "),
+            Mode::Document => new.replace("\r\n", "\n"),
+        };
+        let change = Change {
+            at: range.start,
+            old: self.text[range.clone()].to_string(),
+            new: new.clone(),
+            before: self.selected.clone(),
+            typing,
+        };
+        self.text.replace_range(range.clone(), &new);
+        self.redo.clear();
+        // A run of typed characters undoes as one step, word by word.
+        match self.undo.last_mut() {
+            Some(last)
+                if typing
+                    && last.typing
+                    && change.old.is_empty()
+                    && last.at + last.new.len() == change.at
+                    && !(new.starts_with(char::is_whitespace) && !last.new.ends_with(char::is_whitespace)) =>
+            {
+                last.new.push_str(&new)
+            }
+            _ => self.undo.push(change),
+        }
+        self.after_edit(range.start + new.len()..range.start + new.len(), cx);
+    }
+
+    fn after_edit(&mut self, selected: Range<usize>, cx: &mut Context<Self>) {
+        self.reparse();
+        self.selected = selected;
+        self.reversed = false;
+        self.goal_x = None;
+        self.reveal = Some(self.head());
+        self.update_suggestions();
+        self.wake_caret(cx);
+        cx.emit(Event::Changed);
+        cx.notify();
+    }
+
+    fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
+        let change = if back { self.undo.pop() } else { self.redo.pop() };
+        let Some(change) = change.filter(|_| !self.reading) else { return };
+        let (from, to) = if back { (&change.new, &change.old) } else { (&change.old, &change.new) };
+        self.text.replace_range(change.at..change.at + from.len(), to);
+        let end = change.at + to.len();
+        let selected = if back { change.before.clone() } else { end..end };
+        if back { self.redo.push(change) } else { self.undo.push(change) }
+        self.marked = None;
+        self.after_edit(selected, cx);
+    }
+
+    /// Wraps the selection in `mark`, or unwraps it when already wrapped.
+    fn toggle_wrap(&mut self, mark: &str, cx: &mut Context<Self>) {
+        let Range { start, end } = self.selected.clone();
+        let n = mark.len();
+        if self.text[..start].ends_with(mark) && self.text[end..].starts_with(mark) {
+            let inner = self.text[start..end].to_string();
+            self.replace(start - n..end + n, &inner, false, cx);
+            self.selected = start - n..end - n;
+        } else {
+            let wrapped = format!("{mark}{}{mark}", &self.text[start..end]);
+            self.replace(start..end, &wrapped, false, cx);
+            self.selected = start + n..end + n;
+        }
+        self.suggest = None;
+    }
+
+    fn newline(&mut self, cx: &mut Context<Self>) {
+        let head = self.selected.start;
+        let line = self.line_of(head);
+        let start = self.starts[line];
+        let plain = matches!(self.contexts[line].block, Block::Normal | Block::Quote { .. });
+        let prefix = markdown::continuation(self.line_text(line)).filter(|_| plain && self.selected.is_empty());
+        match prefix {
+            Some((_, true)) if head == self.line_end(line) => self.replace(start..head, "", false, cx),
+            Some((prefix, _)) if head - start >= prefix.trim_end().len() => {
+                self.replace(head..head, &format!("\n{prefix}"), false, cx)
+            }
+            _ => {
+                let text = self.line_text(line);
+                let indent = &text[..text.len() - text.trim_start().len()];
+                let indent = &indent[..indent.len().min(head - start)];
+                self.replace(self.selected.clone(), &format!("\n{indent}"), false, cx)
+            }
+        }
+    }
+
+    fn shift_lines(&mut self, deeper: bool, cx: &mut Context<Self>) {
+        let (first, last) = (self.line_of(self.selected.start), self.line_of(self.selected.end));
+        let single = first == last;
+        if deeper && single && markdown::continuation(self.line_text(first)).is_none() {
+            return self.replace(self.selected.clone(), "    ", false, cx);
+        }
+        let range = self.starts[first]..self.line_end(last);
+        let shifted: Vec<String> = self.text[range.clone()]
+            .split('\n')
+            .map(|line| match deeper {
+                true if line.is_empty() => String::new(),
+                true => format!("    {line}"),
+                false if line.starts_with('\t') => line[1..].to_string(),
+                false => line[line.bytes().take(4).take_while(|b| *b == b' ').count()..].to_string(),
+            })
+            .collect();
+        let shifted = shifted.join("\n");
+        let (old, new) = (range.len(), shifted.len());
+        if old == new {
+            return;
+        }
+        let selected = self.selected.clone();
+        self.replace(range.clone(), &shifted, false, cx);
+        self.selected = if single {
+            let head = (selected.end + new).saturating_sub(old).max(range.start);
+            let head = self.boundary(head);
+            head..head
+        } else {
+            range.start..range.start + new
+        };
+    }
+
+    fn toggle_task(&mut self, line: usize, cx: &mut Context<Self>) {
+        let text = self.line_text(line);
+        let start = self.starts[line];
+        let selected = self.selected.clone();
+        let parsed = markdown::parse(text, line, &self.contexts[line], None, false, &|_| true);
+        if let Some(Marker::Task(done, at)) = parsed.marker {
+            self.replace(start + at..start + at + 1, if done { " " } else { "x" }, false, cx);
+            self.selected = selected;
+        }
+    }
+
+    fn update_suggestions(&mut self) {
+        self.suggest = None;
+        let Some(links) = self.links.clone().filter(|_| self.selected.is_empty() && !self.reading) else { return };
+        let head = self.head();
+        let start = self.starts[self.line_of(head)];
+        let before = &self.text[start..head];
+        let Some(open) = before.rfind("[[") else { return };
+        let query = &before[open + 2..];
+        if query.contains("]]") || query.contains(['|', '#']) {
+            return;
+        }
+        let items = (links.complete)(query);
+        if !items.is_empty() {
+            self.suggest = Some(Suggest { from: start + open + 2, items, selected: 0 });
+        }
+    }
+
+    fn accept_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(suggest) = self.suggest.take() else { return };
+        let Some(item) = suggest.items.get(index) else { return };
+        let head = self.head();
+        let line_end = self.line_end(self.line_of(head));
+        let end = if self.text[head..line_end].starts_with("]]") { head + 2 } else { head };
+        self.replace(suggest.from..end, &format!("{item}]]"), false, cx);
+        self.suggest = None;
+    }
+
+    // ---- movement ---------------------------------------------------------
+
+    fn target(&mut self, to: Move, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let head = self.head();
+        let line = self.line_of(head);
+        if !matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown) {
+            self.goal_x = None;
+        }
+        match to {
+            Move::Left => {
+                self.text[..head].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
+            }
+            Move::Right => {
+                self.text[head..].graphemes(true).next().map_or(head, |g| head + g.len())
+            }
+            Move::WordLeft => {
+                let words = self.text[..head].split_word_bound_indices().rev();
+                words.into_iter().find(|(_, w)| !w.trim().is_empty()).map_or(0, |(i, _)| i)
+            }
+            Move::WordRight => self.text[head..]
+                .split_word_bound_indices()
+                .find(|(_, w)| !w.trim().is_empty())
+                .map_or(self.text.len(), |(i, w)| head + i + w.len()),
+            Move::Home => {
+                // First to the start of the content, then to the start of the line.
+                let start = self.starts[line];
+                let first = match self.contexts.get(line) {
+                    Some(ctx) => markdown::parse(self.line_text(line), line, ctx, None, true, &|_| true).content_start(),
+                    None => 0,
+                };
+                if head == start + first { start } else { start + first.min(self.line_end(line) - start) }
+            }
+            Move::End => self.line_end(line),
+            Move::Top => 0,
+            Move::Bottom => self.text.len(),
+            Move::Up | Move::Down | Move::PageUp | Move::PageDown => {
+                self.layout(self.width, window, cx);
+                let caret = self.caret_bounds(head);
+                let x = *self.goal_x.get_or_insert(caret.origin.x);
+                let page = self.scroll.bounds().size.height * 0.85;
+                let row = &self.rows[line];
+                let text_top = self.tops[line] + row.above;
+                let (up, down) = (caret.top() - px(4.), caret.bottom() + px(4.));
+                // Arrow keys go by visual line, so padding between rows cannot trap the caret.
+                match to {
+                    Move::Up if up >= text_top => self.offset_in_row(line, point(x, up)),
+                    Move::Up if line == 0 => 0,
+                    Move::Up => {
+                        let bottom = self.tops[line - 1] + self.rows[line - 1].above + self.rows[line - 1].text_height();
+                        self.offset_in_row(line - 1, point(x, bottom - px(2.)))
+                    }
+                    Move::Down if down < text_top + row.text_height() => self.offset_in_row(line, point(x, down)),
+                    Move::Down if line + 1 == self.rows.len() => self.text.len(),
+                    Move::Down => self.offset_in_row(line + 1, point(x, self.tops[line + 1] + self.rows[line + 1].above)),
+                    Move::PageUp if caret.top() < page => 0,
+                    Move::PageUp => self.offset_in_row(self.row_at(caret.top() - page), point(x, caret.top() - page)),
+                    _ => self.offset_in_row(self.row_at(caret.bottom() + page), point(x, caret.bottom() + page)),
+                }
+            }
+        }
+    }
+
+    fn row_at(&self, y: Pixels) -> usize {
+        self.tops.partition_point(|top| *top <= y).saturating_sub(1).min(self.rows.len().saturating_sub(1))
+    }
+
+    /// `at` is relative to the document's origin.
+    fn offset_in_row(&self, row: usize, at: Point<Pixels>) -> usize {
+        let Some(r) = self.rows.get(row) else { return 0 };
+        let start = self.starts.get(row).copied().unwrap_or(self.text.len());
+        self.boundary(start + r.hit(at - point(r.x, self.tops[row] + r.above)))
+    }
+
+    fn offset_at(&self, position: Point<Pixels>) -> usize {
+        let at = position - self.bounds.origin;
+        self.offset_in_row(self.row_at(at.y), at)
+    }
+
+    /// Caret rectangle relative to the document's origin.
+    fn caret_bounds(&self, offset: usize) -> Bounds<Pixels> {
+        let line = self.line_of(offset);
+        let Some(row) = self.rows.get(line) else { return Bounds::default() };
+        let at = row.caret(offset - self.starts[line]);
+        Bounds::new(
+            point(row.x + at.x, self.tops[line] + row.above + at.y),
+            size(px(1.5), row.line_height),
+        )
+    }
+
+    // ---- input ------------------------------------------------------------
+
+    fn edit(&mut self, Edit(op): &Edit, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.mode == Mode::Field;
+        if let Some(suggest) = &mut self.suggest {
+            let n = suggest.items.len();
+            match op {
+                Op::Go(Move::Down) => suggest.selected = (suggest.selected + 1) % n,
+                Op::Go(Move::Up) => suggest.selected = (suggest.selected + n - 1) % n,
+                Op::Newline | Op::Indent => {
+                    let selected = suggest.selected;
+                    self.accept_suggestion(selected, cx);
+                }
+                Op::Cancel => self.suggest = None,
+                _ => return self.perform(*op, window, cx),
+            }
+            return cx.notify();
+        }
+        match op {
+            Op::Go(Move::Up) if field => cx.emit(Event::Previous),
+            Op::Go(Move::Down) if field => cx.emit(Event::Next),
+            Op::Newline if field => cx.emit(Event::Submit),
+            Op::Cancel => cx.emit(Event::Cancel),
+            Op::Indent | Op::Outdent | Op::Bold | Op::Italic | Op::ToggleTask if field => {}
+            _ => self.perform(*op, window, cx),
+        }
+    }
+
+    fn perform(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading && !matches!(op, Op::Go(_) | Op::Copy | Op::SelectAll) {
+            return;
+        }
+        match op {
+            Op::Go(to) if self.reading => {
+                let page = self.scroll.bounds().size.height;
+                let by = match to {
+                    Move::Up => px(48.),
+                    Move::Down => px(-48.),
+                    Move::PageUp => page * 0.85,
+                    Move::PageDown => page * -0.85,
+                    Move::Home | Move::Top => self.scroll.max_offset().y,
+                    Move::End | Move::Bottom => -self.scroll.max_offset().y,
+                    _ => px(0.),
+                };
+                self.scroll_by(by);
+                cx.notify();
+            }
+            Op::Go(to) => {
+                let collapse = !self.selected.is_empty();
+                let offset = match to {
+                    Move::Left if collapse => self.selected.start,
+                    Move::Right if collapse => self.selected.end,
+                    _ => self.target(to, window, cx),
+                };
+                self.set_head(offset, false, cx);
+                self.suggest = None;
+            }
+            Op::Select(to) => {
+                let offset = self.target(to, window, cx);
+                self.set_head(offset, true, cx);
+            }
+            Op::Erase(to) => {
+                let mut range = self.selected.clone();
+                if range.is_empty() {
+                    let head = self.head();
+                    let other = self.target(to, window, cx);
+                    range = head.min(other)..head.max(other);
+                    if to == Move::Left && self.text[..head].ends_with("[[") && self.text[head..].starts_with("]]") {
+                        range = head - 1..head + 2;
+                    }
+                }
+                if !range.is_empty() {
+                    self.replace(range, "", false, cx);
+                }
+            }
+            Op::SelectAll => self.select_all(cx),
+            Op::Newline => self.newline(cx),
+            Op::Indent => self.shift_lines(true, cx),
+            Op::Outdent => self.shift_lines(false, cx),
+            Op::Copy | Op::Cut => {
+                if !self.selected.is_empty() {
+                    let text = self.text[self.selected.clone()].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if op == Op::Cut {
+                        self.replace(self.selected.clone(), "", false, cx);
+                    }
+                }
+            }
+            Op::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.replace(self.selected.clone(), &text, false, cx);
+                }
+            }
+            Op::Undo => self.step_history(true, cx),
+            Op::Redo => self.step_history(false, cx),
+            Op::Bold => self.toggle_wrap("**", cx),
+            Op::Italic => self.toggle_wrap("*", cx),
+            Op::ToggleTask => self.toggle_task(self.line_of(self.head()), cx),
+            Op::Cancel => {}
+        }
+    }
+
+    fn scroll_by(&self, by: Pixels) {
+        let offset = self.scroll.offset();
+        let y = (offset.y + by).min(px(0.)).max(-self.scroll.max_offset().y);
+        self.scroll.set_offset(point(offset.x, y));
+    }
+
+    fn link_at(&self, position: Point<Pixels>) -> Option<(Target, bool)> {
+        let at = position - self.bounds.origin;
+        let index = self.row_at(at.y);
+        let row = self.rows.get(index)?;
+        let at = at - point(row.x, self.tops[index] + row.above);
+        let link = row.line.links.iter().find(|link| {
+            row.rects(link.shown.clone()).iter().any(|rect| rect.contains(&at))
+        })?;
+        Some((link.target.clone(), link.revealed))
+    }
+
+    fn task_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let at = position - self.bounds.origin;
+        let index = self.row_at(at.y);
+        let row = self.rows.get(index)?;
+        let x = at.x - row.x;
+        let hit = matches!(row.line.marker, Some(Marker::Task(..))) && x < px(-2.) && x > px(-28.);
+        hit.then_some(index)
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if let Some(line) = self.task_at(event.position) {
+            let reading = std::mem::take(&mut self.reading);
+            self.toggle_task(line, cx);
+            self.reading = reading;
+            self.reveal = None;
+            return;
+        }
+        window.focus(&self.focus, cx);
+        let follow = event.modifiers.secondary(cx);
+        self.pressed_link = self
+            .link_at(event.position)
+            .filter(|(_, revealed)| (!revealed || follow || self.reading) && !event.modifiers.shift)
+            .map(|(target, _)| (target, follow));
+        if self.pressed_link.is_some() {
+            return;
+        }
+        let offset = self.offset_at(event.position);
+        self.goal_x = None;
+        self.dragging = true;
+        match event.click_count {
+            2 => {
+                let line = self.line_of(offset);
+                let start = self.starts[line];
+                let word = self.line_text(line).split_word_bound_indices().find(|(i, w)| {
+                    start + i + w.len() > offset || start + i + w.len() == self.line_end(line)
+                });
+                if let Some((i, word)) = word {
+                    self.selected = start + i..start + i + word.len();
+                    self.reversed = false;
+                }
+                self.dragging = false;
+            }
+            3 => {
+                let line = self.line_of(offset);
+                self.selected = self.starts[line]..self.line_end(line);
+                self.reversed = false;
+                self.dragging = false;
+            }
+            _ => self.set_head(offset, event.modifiers.shift, cx),
+        }
+        self.reveal = None;
+        self.suggest = None;
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.dragging && event.pressed_button == Some(MouseButton::Left) {
+            let offset = self.offset_at(event.position);
+            if offset != self.head() {
+                self.set_head(offset, true, cx);
+            }
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.dragging = false;
+        if let Some((target, new_tab)) = self.pressed_link.take()
+            && self.link_at(event.position).is_some_and(|(now, _)| now == target)
+        {
+            cx.emit(Event::Open { target, new_tab });
+        }
+    }
+
+    // ---- layout -----------------------------------------------------------
+
+    /// Lays out every line, reusing cached rows. Returns the total height.
+    fn layout(&mut self, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
+        if self.width != width {
+            self.cache.clear();
+            self.width = width;
+        }
+        let theme = Theme::get(cx);
+        let old = std::mem::take(&mut self.cache);
+        let show_syntax = !self.reading && self.focus.is_focused(window);
+        let lines = self.starts.len();
+        let touched = self.line_of(self.selected.start)..self.line_of(self.selected.end) + 1;
+        let mut y = px(0.);
+        self.rows.clear();
+        self.tops.clear();
+        for index in 0..lines {
+            let start = self.starts[index];
+            let src = &self.text[start..self.line_end(index)];
+            let ctx = &self.contexts[index];
+            let selection = (show_syntax && touched.contains(&index)).then(|| {
+                self.selected.start.max(start) - start..(self.selected.end - start).min(src.len())
+            });
+            let active = show_syntax && touched.start < ctx.group.end && ctx.group.start < touched.end;
+            let position = (index - ctx.group.start, ctx.group.end - index);
+            let mut hasher = DefaultHasher::new();
+            (src, &ctx.block, &selection, active).hash(&mut hasher);
+            if ctx.block != Block::Normal {
+                position.hash(&mut hasher);
+            }
+            let key = hasher.finish();
+            let row = self.cache.get(&key).or_else(|| old.get(&key)).cloned().unwrap_or_else(|| {
+                let exists = |name: &str| self.links.as_ref().is_none_or(|l| (l.exists)(name));
+                let line = markdown::parse(src, index, ctx, selection, active, &exists);
+                Rc::new(self.shape(line, index, ctx, width, theme, window))
+            });
+            self.cache.insert(key, row.clone());
+            self.tops.push(y);
+            y += row.height;
+            self.rows.push(row);
+        }
+        y
+    }
+
+    fn shape(
+        &self,
+        line: markdown::Line,
+        index: usize,
+        ctx: &LineContext,
+        width: Pixels,
+        theme: &Theme,
+        window: &mut Window,
+    ) -> Row {
+        let first = index == ctx.group.start;
+        let last = index + 1 == ctx.group.end;
+        let mut font_size = px(16.);
+        let mut line_height = px(25.);
+        let (mut above, mut below) = (px(0.), px(0.));
+        let mut x = px(line.quote as f32 * 18.);
+        let mut wrap = true;
+        match &line.kind {
+            Kind::Heading(level) => {
+                (font_size, line_height) = [
+                    (px(27.), px(36.)),
+                    (px(23.), px(32.)),
+                    (px(20.), px(29.)),
+                    (px(18.), px(27.)),
+                    (px(16.5), px(25.)),
+                    (px(15.5), px(25.)),
+                ][level - 1];
+                above = if index == 0 { px(0.) } else { px([18., 14., 10., 8., 6., 6.][level - 1]) };
+                below = px(4.);
+            }
+            Kind::Code | Kind::Fence => {
+                font_size = px(14.);
+                line_height = px(22.);
+                x = px(16.);
+                if line.kind == Kind::Fence && line.text.is_empty() {
+                    line_height = px(12.);
+                }
+            }
+            Kind::Front => {
+                (font_size, line_height, x) = (px(14.), px(24.), px(16.));
+            }
+            Kind::TableRow { .. } => {
+                (font_size, line_height, wrap) = (px(14.), px(24.), false);
+                (above, below) = (px(4.), px(4.));
+            }
+            Kind::TableRule => line_height = px(1.),
+            _ => {}
+        }
+        if let Block::Quote { callout } = &ctx.block {
+            if callout.is_some() {
+                x += px(if first { 30. } else { 4. });
+            }
+            above += px(if first { 8. } else { 0. });
+            below += px(if last { 8. } else { 0. });
+        }
+        if line.marker.is_some() {
+            x += px(26. + line.level as f32 * 26.);
+            below += px(3.);
+        }
+        let runs: Vec<TextRun> = line.runs.iter().map(|(len, flags)| text_run(*len, *flags, &line.kind, theme)).collect();
+        let shaped = window
+            .text_system()
+            .shape_text(
+                line.text.clone().into(),
+                font_size,
+                &runs,
+                wrap.then(|| (width - x - px(if line.kind == Kind::Code { 16. } else { 0. })).max(px(40.))),
+                None,
+            )
+            .ok()
+            .and_then(|lines| lines.into_iter().next())
+            .unwrap_or_default();
+        let mut segments = Vec::new();
+        let mut from = 0;
+        for boundary in shaped.wrap_boundaries() {
+            let to = shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+            segments.push(from..to);
+            from = to;
+        }
+        segments.push(from..line.text.len());
+        let mut height = above + line_height * segments.len() as f32 + below;
+        let mut image = None;
+        if let Kind::Image(target) = &line.kind {
+            let path = self.links.as_ref().and_then(|links| (links.image)(target));
+            if let Some((path, (w, h))) = path.and_then(|p| Some((p.clone(), image::image_dimensions(p).ok()?))) {
+                let shown = width.min(px(w as f32));
+                let shown = size(shown, shown * (h as f32 / w.max(1) as f32));
+                height = shown.height + px(16.);
+                image = Some((path, shown));
+            }
+        }
+        Row { line, shaped, segments, x, above, line_height, height, image }
+    }
+
+    fn field_layout(&mut self, window: &mut Window, cx: &App) -> Pixels {
+        let theme = Theme::get(cx);
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let empty = self.text.is_empty();
+        let shown = if empty { self.placeholder.to_string() } else { self.text.clone() };
+        let run = TextRun {
+            len: shown.len(),
+            font: style.font(),
+            color: if empty { theme.faint } else { style.color },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_text(shown.clone().into(), font_size, &[run], None, None);
+        let shaped = shaped.ok().and_then(|lines| lines.into_iter().next()).unwrap_or_default();
+        let line = markdown::plain(&self.text);
+        let segments = vec![0..self.text.len()];
+        let row = Row { line, shaped, segments, x: px(0.), above: px(0.), line_height, height: line_height, image: None };
+        self.rows = vec![Rc::new(row)];
+        self.tops = vec![px(0.)];
+        line_height
+    }
+
+    fn utf16_len(&self, offset: usize) -> usize {
+        self.text[..self.boundary(offset)].encode_utf16().count()
+    }
+
+    fn from_utf16(&self, offset: usize) -> usize {
+        let mut count = 0;
+        for (i, c) in self.text.char_indices() {
+            if count >= offset {
+                return i;
+            }
+            count += c.len_utf16();
+        }
+        self.text.len()
+    }
+
+    fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.from_utf16(range.start)..self.from_utf16(range.end)
+    }
+}
+
+fn text_run(len: usize, flags: u16, kind: &Kind, theme: &Theme) -> TextRun {
+    let has = |f: u16| flags & f != 0;
+    let mono = has(flag::MONO | flag::CODE);
+    let mut font = font(if mono { theme.mono.clone() } else { UI_FONT.into() });
+    if has(flag::BOLD) {
+        font.weight = if matches!(kind, Kind::Heading(_)) { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+    }
+    if has(flag::ITALIC) {
+        font.style = FontStyle::Italic;
+    }
+    let color = if has(flag::SYNTAX | flag::COMMENT) {
+        theme.faint
+    } else if has(flag::LINK | flag::TAG) {
+        if has(flag::MISSING) { theme.accent.opacity(0.6) } else { theme.accent }
+    } else if has(flag::KEYWORD) {
+        theme.accent
+    } else if has(flag::STRING) {
+        theme.green
+    } else if has(flag::NUMBER) {
+        theme.gold
+    } else if has(flag::CODE) {
+        theme.gold
+    } else if has(flag::MUTED) {
+        theme.muted
+    } else {
+        theme.text
+    };
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        underline: (has(flag::LINK) && !has(flag::SYNTAX)).then(|| UnderlineStyle {
+            thickness: px(1.),
+            color: Some(color.opacity(0.45)),
+            wavy: false,
+        }),
+        strikethrough: has(flag::STRIKE).then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
+    }
+}
+
+pub fn callout_look(kind: &str, theme: &Theme) -> (Hsla, &'static str) {
+    match kind {
+        "tip" | "hint" | "important" => (theme.green, "icons/flame.svg"),
+        "success" | "check" | "done" => (theme.green, "icons/circle-check.svg"),
+        "question" | "help" | "faq" => (theme.gold, "icons/circle-question-mark.svg"),
+        "warning" | "caution" | "attention" => (theme.gold, "icons/triangle-alert.svg"),
+        "danger" | "error" | "bug" | "failure" => (theme.danger, "icons/triangle-alert.svg"),
+        "example" | "idea" => (theme.accent, "icons/lightbulb.svg"),
+        "quote" | "cite" => (theme.muted, "icons/quote.svg"),
+        _ => (theme.blue, "icons/info.svg"),
+    }
+}
+
+impl EntityInputHandler for Editor {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range);
+        actual.replace(self.utf16_len(range.start)..self.utf16_len(range.end));
+        Some(self.text[range].to_string())
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.utf16_len(self.selected.start)..self.utf16_len(self.selected.end),
+            reversed: self.reversed,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|r| self.utf16_len(r.start)..self.utf16_len(r.end))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range.map(|r| self.range_from_utf16(&r)).or(self.marked.take()).unwrap_or(self.selected.clone());
+        self.marked = None;
+        let document = self.mode == Mode::Document;
+        let at_caret = range.is_empty();
+        // Typing the second bracket of `[[` closes the link; typing over `]]` steps past it.
+        if document && at_caret && text == "]" && self.text[range.start..].starts_with(']') {
+            return self.set_head(range.start + 1, false, cx);
+        }
+        self.replace(range.clone(), text, true, cx);
+        if document && at_caret && text == "[" && self.text[..range.start].ends_with('[') && !self.reading {
+            let at = range.start + 1;
+            self.replace(at..at, "]]", false, cx);
+            self.selected = at..at;
+            self.update_suggestions();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reading {
+            return;
+        }
+        let range = range.map(|r| self.range_from_utf16(&r)).or(self.marked.take()).unwrap_or(self.selected.clone());
+        let start = range.start;
+        self.replace(range, text, false, cx);
+        self.marked = (!text.is_empty()).then(|| start..start + text.len());
+        if let Some(selected) = selected {
+            let base = self.utf16_len(start);
+            self.selected = self.range_from_utf16(&(base + selected.start..base + selected.end));
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(self.caret_bounds(self.from_utf16(range.start)) + bounds.origin)
+    }
+
+    fn character_index_for_point(&mut self, at: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.utf16_len(self.offset_at(at)))
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        !self.reading
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let focused = self.focus.is_focused(window);
+        let popup = self.suggest.as_ref().filter(|_| focused && !self.rows.is_empty()).map(|suggest| {
+            let caret = self.caret_bounds(suggest.from) + self.bounds.origin;
+            let items = suggest.items.iter().enumerate().map(|(i, item)| {
+                div()
+                    .id(i)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .truncate()
+                    .when(i == suggest.selected, |d| d.bg(theme.accent_soft))
+                    .hover(|d| d.bg(theme.hover))
+                    .child(item.clone())
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.accept_suggestion(i, cx);
+                    }))
+            });
+            deferred(
+                anchored().position(caret.bottom_left() + point(px(0.), px(4.))).snap_to_window_with_margin(px(8.)).child(
+                    div()
+                        .occlude()
+                        .w(px(300.))
+                        .p_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.raised)
+                        .shadow(vec![popup_shadow(&theme)])
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .text_color(theme.text)
+                        .children(items),
+                ),
+            )
+            .with_priority(1)
+        });
+        div()
+            .id("editor")
+            .w_full()
+            .key_context("Editor")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::edit))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, e, _, cx| this.mouse_up(e, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
+            .child(Surface { editor: cx.entity() })
+            .children(popup)
+    }
+}
+
+pub fn popup_shadow(theme: &Theme) -> BoxShadow {
+    BoxShadow {
+        color: theme.shadow,
+        offset: point(px(0.), px(6.)),
+        blur_radius: px(24.),
+        spread_radius: px(0.),
+        inset: false,
+    }
+}
+
+/// Paints an editor's rows.
+struct Surface {
+    editor: Entity<Editor>,
+}
+
+struct Prepared {
+    hitbox: Hitbox,
+    visible: Range<usize>,
+    images: Vec<AnyElement>,
+    /// Sideways shift that keeps the caret of a narrow field visible.
+    shift: Pixels,
+}
+
+impl Element for Surface {
+    type RequestLayoutState = ();
+    type PrepaintState = Prepared;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        if self.editor.read(cx).mode == Mode::Field {
+            style.size.height = window.line_height().into();
+            return (window.request_layout(style, [], cx), ());
+        }
+        let editor = self.editor.clone();
+        let id = window.request_measured_layout(style, move |known, available, window, cx| {
+            let width = known.width.unwrap_or(match available.width {
+                AvailableSpace::Definite(width) => width,
+                _ => px(700.),
+            });
+            let height = editor.update(cx, |editor, cx| editor.layout(width, window, cx));
+            size(width, height)
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Prepared {
+        let clip = window.content_mask().bounds;
+        let (visible, images, shift) = self.editor.update(cx, |editor, cx| {
+            let mut shift = px(0.);
+            if editor.mode == Mode::Field {
+                editor.field_layout(window, cx);
+                let x = editor.caret_bounds(editor.head()).origin.x;
+                shift = (x + px(2.) - bounds.size.width).max(px(0.));
+            } else {
+                editor.layout(bounds.size.width, window, cx);
+            }
+            editor.bounds = Bounds::new(bounds.origin - point(shift, px(0.)), bounds.size);
+            if let Some(offset) = editor.reveal.take().filter(|_| editor.mode == Mode::Document) {
+                // Scroll just enough to show the caret with a little context.
+                let caret = editor.caret_bounds(offset) + bounds.origin;
+                let view = editor.scroll.bounds();
+                if view.size.height > px(0.) {
+                    let margin = px(48.).min(view.size.height / 4.);
+                    let over = caret.bottom() + margin - view.bottom();
+                    let under = view.top() + margin - caret.top();
+                    if over > px(0.) || under > px(0.) {
+                        let by = if over > px(0.) { -over } else { under };
+                        let offset = editor.scroll.offset();
+                        editor.scroll.set_offset(point(offset.x, (offset.y + by).min(px(0.))));
+                        cx.notify();
+                    }
+                }
+            }
+            let first = editor.row_at(clip.top() - bounds.top());
+            let last = editor.row_at(clip.bottom() - bounds.top()) + 1;
+            let visible = first..last.min(editor.rows.len());
+            let images: Vec<_> = visible
+                .clone()
+                .filter_map(|i| {
+                    let (path, size) = editor.rows[i].image.clone()?;
+                    let element = img(path).w(size.width).h(size.height).rounded_md().into_any_element();
+                    Some((element, bounds.origin + point(px(0.), editor.tops[i] + px(8.)), size))
+                })
+                .collect();
+            (visible, images, shift)
+        });
+        let images = images
+            .into_iter()
+            .map(|(mut element, origin, size)| {
+                element.prepaint_as_root(origin, size.map(AvailableSpace::Definite), window, cx);
+                element
+            })
+            .collect();
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        Prepared { hitbox, visible, images, shift }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        prepared: &mut Prepared,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let theme = Theme::get(cx).clone();
+        let focus = self.editor.read(cx).focus.clone();
+        window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+
+        let editor = self.editor.read(cx);
+        let focused = focus.is_focused(window);
+        let position = window.mouse_position();
+        let over_link = editor.link_at(position).is_some_and(|(_, revealed)| !revealed || editor.reading);
+        let cursor = if over_link || editor.task_at(position).is_some() {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        window.set_cursor_style(cursor, &prepared.hitbox);
+
+        let field = editor.mode == Mode::Field;
+        let rows: Vec<_> = prepared
+            .visible
+            .clone()
+            .map(|i| {
+                let context = editor.contexts.get(i).cloned();
+                let start = editor.starts[i];
+                let end = editor.line_end(i);
+                let selected = (focused && !editor.selected.is_empty()
+                    && editor.selected.start <= end
+                    && editor.selected.end >= start)
+                    .then(|| {
+                        let from = editor.selected.start.max(start) - start;
+                        let to = editor.selected.end.min(end) - start;
+                        (from..to, editor.selected.end > end)
+                    });
+                (i, editor.rows[i].clone(), editor.tops[i], context, selected)
+            })
+            .collect();
+        let caret = (focused && !editor.reading && editor.caret_on && (editor.selected.is_empty() || field))
+            .then(|| editor.caret_bounds(editor.head()) + editor.bounds.origin);
+        let marked = editor.marked.clone().map(|r| (editor.caret_bounds(r.start), editor.caret_bounds(r.end)));
+        let origin = bounds.origin - point(prepared.shift, px(0.));
+
+        // Fields clip their own overflow; documents rely on the scroll container.
+        let mask = field.then(|| ContentMask { bounds });
+        window.with_content_mask(mask, |window| {
+            for (index, row, top, context, selected) in &rows {
+                let row_bounds = Bounds::new(origin + point(px(0.), *top), size(bounds.size.width, row.height));
+                if let Some(context) = context {
+                    paint_backdrop(row, *index, context, row_bounds, &theme, window, cx);
+                }
+                let text_origin = row_bounds.origin + point(row.x, row.above);
+                let mut at = 0;
+                for (len, flags) in &row.line.runs {
+                    let range = at..at + len;
+                    at += len;
+                    let color = match flags {
+                        f if f & flag::SYNTAX != 0 => continue,
+                        f if f & flag::CODE != 0 => theme.code_bg,
+                        f if f & flag::MARK != 0 => theme.highlight,
+                        f if f & flag::TAG != 0 => theme.accent_soft,
+                        _ => continue,
+                    };
+                    for rect in row.rects(range) {
+                        let rect = Bounds::new(
+                            text_origin + rect.origin + point(px(-2.), px(2.)),
+                            rect.size + size(px(4.), px(-4.)),
+                        );
+                        window.paint_quad(fill(rect, color).corner_radii(px(5.)));
+                    }
+                }
+                if let Some((range, past_end)) = selected {
+                    let shown = row.line.to_shown(range.start)..row.line.to_shown(range.end);
+                    for rect in row.rects(shown) {
+                        window.paint_quad(fill(rect + text_origin, theme.selection));
+                    }
+                    if *past_end {
+                        let end = row.caret(range.end);
+                        let tail = Bounds::new(text_origin + end, size(px(6.), row.line_height));
+                        window.paint_quad(fill(tail, theme.selection));
+                    }
+                }
+                row.shaped.paint(text_origin, row.line_height, TextAlign::Left, None, window, cx).ok();
+            }
+            for image in &mut prepared.images {
+                image.paint(window, cx);
+            }
+            if let Some((from, to)) = marked {
+                let line = Bounds::from_corners(origin + from.bottom_left(), origin + to.bottom_left() + point(px(0.), px(1.)));
+                window.paint_quad(fill(line, theme.accent));
+            }
+            if let Some(mut caret) = caret {
+                let trim = caret.size.height * 0.1;
+                caret.origin.y += trim;
+                caret.size.height -= trim * 2.;
+                window.paint_quad(fill(caret, theme.accent));
+            }
+        });
+
+        // Dragging a selection continues outside the text.
+        let editor = self.editor.downgrade();
+        let hitbox = prepared.hitbox.clone();
+        let last_hand = RefCell::new(over_link);
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            editor
+                .update(cx, |editor, cx| {
+                    editor.mouse_move(event, cx);
+                    if hitbox.is_hovered(window) {
+                        let hand = editor.link_at(event.position).is_some() || editor.task_at(event.position).is_some();
+                        if last_hand.replace(hand) != hand {
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+        });
+    }
+}
+
+/// Everything behind and beside the text: code panels, quote bars, bullets, checkboxes.
+fn paint_backdrop(
+    row: &Row,
+    index: usize,
+    ctx: &LineContext,
+    bounds: Bounds<Pixels>,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let first = index == ctx.group.start;
+    let last = index + 1 == ctx.group.end;
+    let rounded = |r: f32| Corners {
+        top_left: px(if first { r } else { 0. }),
+        top_right: px(if first { r } else { 0. }),
+        bottom_left: px(if last { r } else { 0. }),
+        bottom_right: px(if last { r } else { 0. }),
+    };
+    let line = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds::new(bounds.origin + point(x, y), size(w, h));
+    let small_text = |text: String, window: &mut Window| {
+        let run = TextRun {
+            len: text.len(),
+            font: font(UI_FONT),
+            color: theme.faint,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().shape_line(text.into(), px(12.), &[run], None)
+    };
+    match &ctx.block {
+        Block::Code { lang } => {
+            window.paint_quad(fill(bounds, theme.code_bg).corner_radii(rounded(8.)));
+            if first && !lang.is_empty() {
+                let label = small_text(lang.to_string(), window);
+                let at = bounds.top_right() - point(label.width() + px(12.), px(-6.));
+                label.paint(at, px(16.), TextAlign::Left, None, window, cx).ok();
+            }
+        }
+        Block::Front => {
+            window.paint_quad(fill(bounds, theme.panel).corner_radii(rounded(8.)));
+        }
+        Block::Table { widths } => {
+            if matches!(row.line.kind, Kind::TableRow { .. } | Kind::TableRule) {
+                // Cells are padded monospace, so column edges follow from character counts.
+                let mono = window.text_system().resolve_font(&font(theme.mono.clone()));
+                let cell = window.text_system().layout_width(mono, px(14.), 'm');
+                let mut x = px(0.);
+                let total = cell * widths.iter().map(|w| w + 3).sum::<usize>() as f32;
+                if first {
+                    let head = line(px(0.), px(0.), total, bounds.size.height);
+                    window.paint_quad(fill(head, theme.panel));
+                    window.paint_quad(fill(line(px(0.), px(0.), total, px(1.)), theme.border));
+                }
+                window.paint_quad(fill(line(px(0.), bounds.size.height - px(1.), total, px(1.)), theme.border));
+                for width in std::iter::once(None).chain(widths.iter().map(Some)) {
+                    x += width.map_or(px(0.), |w| cell * (w + 3) as f32);
+                    window.paint_quad(fill(line(x, px(0.), px(1.), bounds.size.height), theme.border));
+                }
+            }
+        }
+        Block::Quote { callout: Some(kind) } => {
+            let (color, icon) = callout_look(kind, theme);
+            window.paint_quad(fill(bounds, color.opacity(0.1)).corner_radii(rounded(8.)));
+            if first {
+                let at = line(px(22.), row.above + px(4.), px(17.), px(17.));
+                window.paint_svg(at, icon.into(), None, TransformationMatrix::unit(), color, cx).ok();
+            }
+        }
+        Block::Quote { callout: None } => {
+            for depth in 0..row.line.quote {
+                window.paint_quad(fill(line(px(depth as f32 * 18.), px(0.), px(3.), bounds.size.height), theme.accent));
+            }
+        }
+        Block::Normal => {}
+    }
+    if row.line.kind == Kind::Rule {
+        window.paint_quad(fill(line(px(0.), bounds.size.height / 2., bounds.size.width, px(1.)), theme.border));
+    }
+    let base = row.x - px(26.);
+    for level in 0..if row.line.marker.is_some() { row.line.level } else { 0 } {
+        let guide = line(px(level as f32 * 26. + 9.), px(0.), px(1.), bounds.size.height);
+        window.paint_quad(fill(guide, theme.border));
+    }
+    match &row.line.marker {
+        Some(Marker::Bullet) => {
+            let dot = line(base + px(7.), row.above + row.line_height / 2. - px(2.5), px(5.), px(5.));
+            window.paint_quad(fill(dot, theme.muted).corner_radii(px(2.5)));
+        }
+        Some(Marker::Number(number)) => {
+            let run = text_run(number.len(), flag::MUTED, &Kind::Text, theme);
+            let label = window.text_system().shape_line(number.clone().into(), px(16.), &[run], None);
+            let at = bounds.origin + point(row.x - px(7.) - label.width(), row.above);
+            label.paint(at, row.line_height, TextAlign::Left, None, window, cx).ok();
+        }
+        Some(Marker::Task(done, _)) => {
+            let at = line(base + px(1.), row.above + (row.line_height - px(16.)) / 2., px(16.), px(16.));
+            if *done {
+                window.paint_quad(fill(at, theme.accent).corner_radii(px(4.)));
+                let tick = Bounds::new(at.origin + point(px(2.), px(2.)), size(px(12.), px(12.)));
+                let icon = "icons/check.svg".into();
+                window.paint_svg(tick, icon, None, TransformationMatrix::unit(), theme.on_accent, cx).ok();
+            } else {
+                window.paint_quad(quad(at, px(4.), transparent_black(), px(1.5), theme.faint, BorderStyle::Solid));
+            }
+        }
+        None => {}
+    }
+}

@@ -1,0 +1,55 @@
+// No console window next to the app on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use gpui::{prelude::*, *};
+use rubsidian::{assets::Assets, workspace};
+use std::path::PathBuf;
+
+fn settings_file() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    base.unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config")).join("rubsidian/state.json")
+}
+
+fn main() {
+    let mut settings = workspace::Settings::load(settings_file());
+    if let Some(folder) = std::env::args_os().nth(1).map(PathBuf::from) {
+        let Some(folder) = std::fs::canonicalize(&folder).ok().filter(|f| f.is_dir()) else {
+            eprintln!("rubsidian: {} is not a folder", folder.display());
+            std::process::exit(1);
+        };
+        if settings.vault.as_ref() != Some(&folder) {
+            settings.tabs.clear();
+            settings.vault = Some(folder);
+        }
+    }
+    gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
+        workspace::init(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(640.), px(400.))),
+            window_decorations: Some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("rubsidian".into()),
+            titlebar: Some(TitlebarOptions { title: Some("Rubsidian".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let window = cx.open_window(options, |window, cx| {
+            cx.new(|cx| workspace::Workspace::new(settings, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = window.await {
+                eprintln!("rubsidian: could not open a window: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}

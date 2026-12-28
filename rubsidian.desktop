@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rubsidian
+Comment=Markdown vault editor
+Exec=rubsidian
+Icon=rubsidian
+Categories=Office;TextEditor;
+StartupWMClass=rubsidian

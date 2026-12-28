@@ -1,0 +1,2110 @@
+//! The window: ribbon, sidebars, tabs, and everything that happens between them.
+use crate::editor::{Editor, Event, Links, Mode, popup_shadow};
+use crate::markdown::{self, Target};
+use crate::theme::{Theme, UI_FONT};
+use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
+use crate::vault::{self, Mention, Note, Vault, stem};
+use gpui::{prelude::*, *};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Cmd {
+    NewNote,
+    NewNoteIn(PathBuf),
+    CreateNamed(String),
+    NewFolder(PathBuf),
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    Back,
+    Forward,
+    OpenNote(PathBuf),
+    OpenInNewTab(PathBuf),
+    OpenVault,
+    StarterVault,
+    QuickOpen,
+    Palette,
+    SearchVault,
+    ToggleLeft,
+    ToggleRight,
+    ToggleReading,
+    ToggleTheme,
+    DailyNote,
+    Rename(PathBuf),
+    RenameCurrent,
+    Delete(PathBuf),
+    DeleteCurrent,
+    CopyLink(PathBuf),
+    CollapseAll,
+    Save,
+}
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = rubsidian, no_json)]
+pub struct Run(pub Cmd);
+
+const KEYS: &[(&str, Cmd)] = &[
+    ("secondary-n", Cmd::NewNote),
+    ("secondary-t", Cmd::NewTab),
+    ("secondary-w", Cmd::CloseTab),
+    ("ctrl-tab", Cmd::NextTab),
+    ("ctrl-shift-tab", Cmd::PreviousTab),
+    ("alt-left", Cmd::Back),
+    ("alt-right", Cmd::Forward),
+    ("secondary-o", Cmd::QuickOpen),
+    ("secondary-p", Cmd::Palette),
+    ("secondary-shift-f", Cmd::SearchVault),
+    ("secondary-e", Cmd::ToggleReading),
+    ("secondary-s", Cmd::Save),
+    ("f2", Cmd::RenameCurrent),
+];
+
+/// What the command palette offers.
+const COMMANDS: &[(&str, Cmd)] = &[
+    ("Create a note", Cmd::NewNote),
+    ("Open a note", Cmd::QuickOpen),
+    ("Open today's daily note", Cmd::DailyNote),
+    ("Search all notes", Cmd::SearchVault),
+    ("Switch between editing and reading", Cmd::ToggleReading),
+    ("Switch between light and dark", Cmd::ToggleTheme),
+    ("Show or hide the left sidebar", Cmd::ToggleLeft),
+    ("Show or hide the right sidebar", Cmd::ToggleRight),
+    ("Go back", Cmd::Back),
+    ("Go forward", Cmd::Forward),
+    ("Open a new tab", Cmd::NewTab),
+    ("Close this tab", Cmd::CloseTab),
+    ("Rename this note", Cmd::RenameCurrent),
+    ("Delete this note", Cmd::DeleteCurrent),
+    ("Collapse all folders", Cmd::CollapseAll),
+    ("Open another vault", Cmd::OpenVault),
+];
+
+pub fn bind_keys(cx: &mut App) {
+    let keys: Vec<_> = KEYS.iter().map(|(key, cmd)| bind(key, Run(cmd.clone()), "Workspace", cx)).collect();
+    cx.bind_keys(keys);
+}
+
+fn shortcut(cmd: &Cmd) -> Option<String> {
+    let (key, _) = KEYS.iter().find(|(_, c)| c == cmd)?;
+    let parts = key.split('-').map(|part| match part {
+        "secondary" => if cfg!(target_os = "macos") { "Cmd".into() } else { "Ctrl".into() },
+        part => part[..1].to_uppercase() + &part[1..],
+    });
+    Some(parts.collect::<Vec<String>>().join("+"))
+}
+
+/// Remembered between runs.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Settings {
+    pub vault: Option<PathBuf>,
+    pub light: bool,
+    pub tabs: Vec<PathBuf>,
+    pub active: usize,
+    pub left: f32,
+    pub right: f32,
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { vault: None, light: false, tabs: vec![], active: 0, left: 270., right: 270., file: None }
+    }
+}
+
+impl Settings {
+    pub fn load(file: PathBuf) -> Self {
+        let read = std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok());
+        Settings { file: Some(file), ..read.unwrap_or_default() }
+    }
+
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        if let (Some(dir), Ok(text)) = (file.parent(), serde_json::to_string_pretty(self)) {
+            std::fs::create_dir_all(dir).ok();
+            vault::write_atomic(file, &text).ok();
+        }
+    }
+}
+
+struct Tab {
+    id: usize,
+    path: Option<PathBuf>,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    title: Entity<Editor>,
+    body: Entity<Editor>,
+    /// What we last read from or wrote to disk, with `\n` line ends.
+    saved: String,
+    crlf: bool,
+    dirty: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct TreeRow {
+    path: PathBuf,
+    folder: bool,
+    depth: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LeftPane {
+    Files,
+    Search,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RightPane {
+    Backlinks,
+    Outline,
+}
+
+struct PickItem {
+    label: String,
+    detail: String,
+    cmd: Cmd,
+}
+
+struct Picker {
+    files: bool,
+    query: Entity<Editor>,
+    items: Vec<PickItem>,
+    selected: usize,
+    scroll: ScrollHandle,
+    _subscription: Subscription,
+}
+
+struct Menu {
+    at: Point<Pixels>,
+    items: Vec<(&'static str, &'static str, Cmd)>,
+}
+
+struct Renaming {
+    path: PathBuf,
+    input: Entity<Editor>,
+    _subscription: Subscription,
+}
+
+#[derive(Clone)]
+struct DraggedPath(PathBuf);
+
+#[derive(Clone, Copy, PartialEq)]
+enum DraggedEdge {
+    Left,
+    Right,
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    settings: Settings,
+    vault: Rc<RefCell<Arc<Vault>>>,
+    /// Bumped by our own file changes so a scan that raced with one is discarded.
+    generation: usize,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: usize,
+    left: Option<LeftPane>,
+    right: Option<RightPane>,
+    last_left: LeftPane,
+    last_right: RightPane,
+    expanded: HashSet<PathBuf>,
+    tree: Vec<TreeRow>,
+    tree_scroll: UniformListScrollHandle,
+    side_scroll: [ScrollHandle; 2],
+    grabs: [Grab; 3],
+    search: Entity<Editor>,
+    results: Vec<Mention>,
+    backlinks: Vec<Mention>,
+    outline: Vec<(usize, usize, String)>,
+    stats: (usize, usize),
+    picker: Option<Picker>,
+    menu: Option<Menu>,
+    renaming: Option<Renaming>,
+    toast: Option<SharedString>,
+    toast_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
+    _watch: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Workspace {
+    pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mono = Theme::pick_mono(cx);
+        cx.set_global(Theme::new(!settings.light, mono));
+        let search = cx.new(|cx| {
+            let mut field = Editor::new(Mode::Field, "", window, cx);
+            field.placeholder = "Search all notes".into();
+            field
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
+                Event::Changed => this.refresh_search(cx),
+                Event::Submit => {
+                    if let Some(hit) = this.results.first() {
+                        let (path, offset) = (hit.path.clone(), hit.offset);
+                        this.open_at(&path, offset, window, cx);
+                    }
+                }
+                Event::Cancel => this.focus_active(window, cx),
+                _ => {}
+            }),
+            cx.on_app_quit(|this, cx| {
+                this.save_all(cx);
+                this.remember();
+                async {}
+            }),
+        ];
+        let watch = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok((old, generation)) = this.update(cx, |this, _| (this.vault(), this.generation)) else { break };
+                if old.root.as_os_str().is_empty() {
+                    continue;
+                }
+                let scan = cx.background_executor().spawn(async move {
+                    let new = Vault::scan(&old.root, Some(&old));
+                    (new != *old).then_some(new)
+                });
+                if let Some(new) = scan.await {
+                    this.update_in(cx, |this, window, cx| {
+                        if this.generation == generation && this.vault().root == new.root {
+                            this.vault.replace(Arc::new(new));
+                            this.reload_tabs(window, cx);
+                            this.vault_changed(cx);
+                        }
+                    })
+                    .ok();
+                }
+            }
+        });
+        let mut this = Workspace {
+            focus: cx.focus_handle(),
+            settings: settings.clone(),
+            vault: Default::default(),
+            generation: 0,
+            tabs: vec![],
+            active: 0,
+            next_id: 0,
+            left: Some(LeftPane::Files),
+            right: Some(RightPane::Backlinks),
+            last_left: LeftPane::Files,
+            last_right: RightPane::Backlinks,
+            expanded: HashSet::new(),
+            tree: vec![],
+            tree_scroll: UniformListScrollHandle::new(),
+            side_scroll: Default::default(),
+            grabs: Default::default(),
+            search,
+            results: vec![],
+            backlinks: vec![],
+            outline: vec![],
+            stats: (0, 0),
+            picker: None,
+            menu: None,
+            renaming: None,
+            toast: None,
+            toast_task: None,
+            save_task: None,
+            _watch: watch,
+            _subscriptions: subscriptions,
+        };
+        if let Some(root) = settings.vault.filter(|root| root.is_dir()) {
+            this.open_vault(root, window, cx);
+            for path in &settings.tabs {
+                if this.vault().notes.contains_key(path) {
+                    this.open(path, true, window, cx);
+                }
+            }
+            this.activate(settings.active.min(this.tabs.len().saturating_sub(1)), window, cx);
+        }
+        window.focus(&this.focus, cx);
+        this
+    }
+
+    fn vault(&self) -> Arc<Vault> {
+        self.vault.borrow().clone()
+    }
+
+    fn has_vault(&self) -> bool {
+        !self.vault.borrow().root.as_os_str().is_empty()
+    }
+
+    fn remember(&mut self) {
+        self.settings.vault = self.has_vault().then(|| self.vault().root.clone());
+        self.settings.tabs = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+        let before = self.tabs.iter().take(self.active).filter(|t| t.path.is_some()).count();
+        self.settings.active = before;
+        self.settings.save();
+    }
+
+    pub fn open_vault(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all(cx);
+        if self.tabs.iter().any(|t| t.dirty) {
+            return; // Saving failed and said so; do not drop the text.
+        }
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        self.tabs.clear();
+        self.active = 0;
+        self.expanded.clear();
+        self.generation += 1;
+        self.vault.replace(Arc::new(Vault::scan(&root, None)));
+        self.vault_changed(cx);
+        self.active_changed(window, cx);
+        self.remember();
+    }
+
+    /// Rereads the folder now, after we changed files ourselves.
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let old = self.vault();
+        self.vault.replace(Arc::new(Vault::scan(&old.root, Some(&old))));
+        self.vault_changed(cx);
+    }
+
+    fn vault_changed(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_tree();
+        for tab in &self.tabs {
+            tab.body.update(cx, |body, cx| body.refresh(cx));
+        }
+        self.refresh_search(cx);
+        self.refresh_note(cx);
+    }
+
+    fn rebuild_tree(&mut self) {
+        let vault = self.vault();
+        let mut children: HashMap<&Path, Vec<(&PathBuf, bool)>> = HashMap::new();
+        for (path, folder) in vault.folders.iter().map(|p| (p, true)).chain(vault.notes.keys().map(|p| (p, false))) {
+            children.entry(path.parent().unwrap_or(Path::new(""))).or_default().push((path, folder));
+        }
+        for list in children.values_mut() {
+            list.sort_by_cached_key(|(path, folder)| {
+                (!folder, path.file_name().unwrap_or_default().to_string_lossy().to_lowercase())
+            });
+        }
+        self.tree.clear();
+        let mut pending: Vec<(&PathBuf, bool, usize)> = Vec::new();
+        let push = |pending: &mut Vec<_>, dir: &Path, depth| {
+            pending.extend(children.get(dir).into_iter().flatten().rev().map(|(p, f)| (*p, *f, depth)));
+        };
+        push(&mut pending, Path::new(""), 0);
+        while let Some((path, folder, depth)) = pending.pop() {
+            self.tree.push(TreeRow { path: path.clone(), folder, depth });
+            if folder && self.expanded.contains(path) {
+                push(&mut pending, path, depth + 1);
+            }
+        }
+    }
+
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).text().to_string();
+        self.results = self.vault().search(&query, 200);
+        cx.notify();
+    }
+
+    /// Recomputes what the right sidebar and status bar say about the active note.
+    fn refresh_note(&mut self, cx: &mut Context<Self>) {
+        self.backlinks = match self.current_path() {
+            Some(path) => self.vault().backlinks(&path),
+            None => vec![],
+        };
+        self.refresh_text(cx);
+    }
+
+    fn refresh_text(&mut self, cx: &mut Context<Self>) {
+        let text = self.tabs.get(self.active).map(|t| t.body.read(cx).text()).unwrap_or("");
+        self.outline = markdown::headings(text);
+        self.stats = (text.split_whitespace().count(), text.chars().count());
+        cx.notify();
+    }
+
+    fn say(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast = Some(message.into());
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    // ---- tabs and files ---------------------------------------------------
+
+    fn current_path(&self) -> Option<PathBuf> {
+        self.tabs.get(self.active)?.path.clone()
+    }
+
+    fn make_tab(
+        &mut self,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Tab> {
+        let mut raw = String::new();
+        if let Some(path) = &path {
+            match std::fs::read(self.vault().root.join(path)).map(String::from_utf8) {
+                Ok(Ok(text)) => raw = text,
+                Ok(Err(_)) => {
+                    self.say(format!("“{}” is not UTF-8 text, so it was left alone", stem(path)), cx);
+                    return None;
+                }
+                Err(error) => {
+                    self.say(format!("Could not open “{}”: {error}", stem(path)), cx);
+                    return None;
+                }
+            }
+        }
+        let crlf = raw.contains("\r\n");
+        let text = raw.replace("\r\n", "\n");
+        let id = self.next_id;
+        self.next_id += 1;
+        let name = path.as_deref().map(stem).unwrap_or_default();
+        let title = cx.new(|cx| {
+            let mut title = Editor::new(Mode::Field, &name, window, cx);
+            title.placeholder = "Untitled".into();
+            title
+        });
+        let (exists, image, complete) = (self.vault.clone(), self.vault.clone(), self.vault.clone());
+        let links = Links {
+            exists: Box::new(move |name| exists.borrow().resolve(name).is_some()),
+            image: Box::new(move |name| image.borrow().resolve_file(name)),
+            complete: Box::new(move |query| {
+                let vault = complete.borrow();
+                let mut found: Vec<_> = vault
+                    .notes
+                    .keys()
+                    .filter_map(|p| Some((-vault::fuzzy(query, &stem(p))?, p)))
+                    .collect();
+                found.sort();
+                found.into_iter().take(8).map(|(_, p)| vault.link_text(p)).collect()
+            }),
+        };
+        let body = cx.new(|cx| {
+            let mut body = Editor::new(Mode::Document, &text, window, cx);
+            body.links = Some(Rc::new(links));
+            body
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&title, window, move |this, _, event, window, cx| match event {
+                Event::Submit | Event::Next => {
+                    this.commit_title(id, window, cx);
+                    this.focus_active(window, cx);
+                }
+                Event::Blur => this.commit_title(id, window, cx),
+                Event::Cancel => {
+                    this.reset_title(id, cx);
+                    this.focus_active(window, cx);
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&body, window, move |this, _, event, window, cx| match event {
+                Event::Changed => this.edited(id, cx),
+                Event::Open { target, new_tab } => this.follow(target.clone(), *new_tab, window, cx),
+                _ => {}
+            }),
+        ];
+        Some(Tab {
+            id,
+            path,
+            back: vec![],
+            forward: vec![],
+            title,
+            body,
+            saved: text,
+            crlf,
+            dirty: false,
+            _subscriptions: subscriptions,
+        })
+    }
+
+    fn open(&mut self, path: &Path, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path)) {
+            return self.activate(index, window, cx);
+        }
+        let Some(mut tab) = self.make_tab(Some(path.to_path_buf()), window, cx) else { return };
+        if new_tab || self.tabs.is_empty() {
+            let at = (self.active + 1).min(self.tabs.len());
+            self.tabs.insert(at, tab);
+            return self.activate(at, window, cx);
+        }
+        if !self.save(self.active, cx) {
+            return;
+        }
+        let old = &self.tabs[self.active];
+        tab.back = old.back.clone();
+        tab.back.extend(old.path.clone());
+        let reading = old.body.read(cx).reading;
+        tab.body.update(cx, |body, _| body.reading = reading);
+        self.tabs[self.active] = tab;
+        self.active_changed(window, cx);
+    }
+
+    fn open_at(&mut self, path: &Path, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(path, false, window, cx);
+        if self.current_path().as_deref() == Some(path) {
+            self.tabs[self.active].body.update(cx, |body, cx| body.jump(offset, cx));
+        }
+    }
+
+    fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let (mut behind, mut ahead) = (tab.back.clone(), tab.forward.clone());
+        let (from, to) = if back { (&mut behind, &mut ahead) } else { (&mut ahead, &mut behind) };
+        let vault = self.vault.borrow().clone();
+        let Some(path) = std::iter::from_fn(|| from.pop()).find(|p| vault.notes.contains_key(p)) else { return };
+        to.extend(tab.path.clone());
+        if self.tabs.iter().any(|t| t.path.as_ref() == Some(&path)) {
+            return self.open(&path, false, window, cx);
+        }
+        self.open(&path, false, window, cx);
+        if self.current_path().as_ref() == Some(&path) {
+            let tab = &mut self.tabs[self.active];
+            (tab.back, tab.forward) = (behind, ahead);
+        }
+    }
+
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active < self.tabs.len() {
+            self.save(self.active, cx);
+        }
+        self.active = index;
+        self.active_changed(window, cx);
+    }
+
+    fn active_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Some(path) = self.current_path() {
+            let mut opened = false;
+            for folder in path.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+                opened |= self.expanded.insert(folder.to_path_buf());
+            }
+            if opened {
+                self.rebuild_tree();
+            }
+            if let Some(row) = self.tree.iter().position(|row| row.path == path) {
+                self.tree_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+        let name = self.current_path().map(|p| format!("{} – ", stem(&p))).unwrap_or_default();
+        window.set_window_title(&format!("{name}Rubsidian"));
+        self.refresh_note(cx);
+        self.focus_active(window, cx);
+    }
+
+    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.get(self.active).filter(|t| t.path.is_some()) {
+            Some(tab) => window.focus(&tab.body.read(cx).focus.clone(), cx),
+            None => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || !self.save(index, cx) {
+            return;
+        }
+        self.tabs.remove(index);
+        if index < self.active || self.active == self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.active_changed(window, cx);
+    }
+
+    fn follow(&mut self, target: Target, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Target::Url(url) => {
+                if ["http://", "https://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
+                    cx.open_url(&url);
+                }
+            }
+            Target::Tag(tag) => {
+                self.show_left(LeftPane::Search, cx);
+                self.search.update(cx, |search, cx| search.set_text(&tag, cx));
+                self.refresh_search(cx);
+            }
+            Target::Note(name) => {
+                let (note, heading) = name.split_once('#').unwrap_or((&name, ""));
+                let path = if note.is_empty() { self.current_path() } else { self.vault().resolve(note) };
+                match path {
+                    Some(path) => {
+                        self.open(&path, new_tab, window, cx);
+                        let line = self.outline.iter().find(|(_, _, t)| t.eq_ignore_ascii_case(heading.trim()));
+                        if let Some((line, ..)) = line.cloned() {
+                            self.tabs[self.active].body.update(cx, |body, cx| body.jump_to_line(line, cx));
+                        }
+                    }
+                    None => self.create_named(note, new_tab, window, cx),
+                }
+            }
+        }
+    }
+
+    /// Creates (or opens) a note called `name`, which may include folders.
+    fn create_named(&mut self, name: &str, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let name = name.trim().trim_end_matches(".md");
+        if !name.split('/').all(vault::valid_name) {
+            return self.say(format!("“{name}” cannot be used as a note name"), cx);
+        }
+        let path = PathBuf::from(format!("{name}.md"));
+        if !self.vault().root.join(&path).exists() {
+            if let Err(error) = self.vault().create_note(&path, "") {
+                return self.say(format!("Could not create the note: {error}"), cx);
+            }
+            self.rescan(cx);
+        }
+        self.open(&path, new_tab, window, cx);
+    }
+
+    fn new_note(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_vault() {
+            return;
+        }
+        let path = self.vault().free_path(folder, "Untitled", ".md");
+        if let Err(error) = self.vault().create_note(&path, "") {
+            return self.say(format!("Could not create the note: {error}"), cx);
+        }
+        self.rescan(cx);
+        self.open(&path, false, window, cx);
+        if let Some(tab) = self.tabs.get(self.active) {
+            let title = tab.title.clone();
+            title.update(cx, |title, cx| title.select_all(cx));
+            window.focus(&title.read(cx).focus.clone(), cx);
+        }
+    }
+
+    fn edited(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.dirty = true;
+        }
+        self.refresh_text(cx);
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            this.update(cx, |this, cx| this.save_all(cx)).ok();
+        }));
+    }
+
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.tabs.len() {
+            self.save(index, cx);
+        }
+    }
+
+    /// Returns false when unsaved text would be lost by moving on.
+    fn save(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let vault = self.vault();
+        let tab = &mut self.tabs[index];
+        let Some(path) = tab.path.clone().filter(|_| tab.dirty) else { return true };
+        let full = vault.root.join(&path);
+        let text = tab.body.read(cx).text().to_string();
+        let mut conflict = None;
+        // Another program may have changed the file since we read it: keep its version too.
+        if let Ok(disk) = std::fs::read(&full) {
+            let theirs = String::from_utf8_lossy(&disk).replace("\r\n", "\n");
+            if theirs != tab.saved && theirs != text {
+                let folder = path.parent().unwrap_or(Path::new(""));
+                let copy = vault.free_path(folder, &format!("{} (conflict)", stem(&path)), ".md");
+                if let Err(error) = std::fs::copy(&full, vault.root.join(&copy)) {
+                    self.say(format!("Not saved, the file changed on disk: {error}"), cx);
+                    return false;
+                }
+                conflict = Some(copy);
+            }
+        }
+        let out = if tab.crlf { text.replace('\n', "\r\n") } else { text.clone() };
+        if let Err(error) = vault::write_atomic(&full, &out) {
+            self.say(format!("Not saved: {error:#}"), cx);
+            return false;
+        }
+        tab.saved = text;
+        tab.dirty = false;
+        self.generation += 1;
+        let modified = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+        drop(vault);
+        let known = Arc::make_mut(&mut *self.vault.borrow_mut())
+            .notes
+            .insert(path, Note { modified, text: out.into() })
+            .is_some();
+        if let Some(copy) = conflict {
+            self.say(format!("This note changed on disk. The other version is in “{}”", stem(&copy)), cx);
+        }
+        if !known {
+            self.rescan(cx);
+        }
+        true
+    }
+
+    /// Picks up changes other programs made to open notes.
+    fn reload_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vault = self.vault();
+        let mut gone = false;
+        for tab in self.tabs.iter_mut().filter(|t| !t.dirty) {
+            let Some(path) = &tab.path else { continue };
+            match vault.notes.get(path) {
+                Some(note) => {
+                    let text = note.text.replace("\r\n", "\n");
+                    if text != tab.saved {
+                        tab.body.update(cx, |body, cx| body.set_text(&text, cx));
+                        tab.crlf = note.text.contains("\r\n");
+                        tab.saved = text;
+                    }
+                }
+                None => {
+                    tab.path = None;
+                    gone = true;
+                }
+            }
+        }
+        if gone {
+            self.drop_empty_tabs(window, cx);
+        }
+    }
+
+    fn drop_empty_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        self.tabs.retain(|t| t.path.is_some());
+        let found = self.tabs.iter().position(|t| Some(t.id) == active);
+        self.active = found.unwrap_or(self.active.min(self.tabs.len().saturating_sub(1)));
+        self.active_changed(window, cx);
+    }
+
+    fn commit_title(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let Some(path) = tab.path.clone() else { return };
+        let name = tab.title.read(cx).text().trim().to_string();
+        self.rename_to(&path, &name, window, cx);
+        self.reset_title(id, cx);
+    }
+
+    fn reset_title(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let name = tab.path.as_deref().map(stem).unwrap_or_default();
+        tab.title.update(cx, |title, cx| {
+            if title.text() != name {
+                title.set_text(&name, cx)
+            }
+        });
+    }
+
+    fn rename_to(&mut self, path: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.vault().folders.iter().any(|f| f == path);
+        let old = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { stem(path) };
+        if name.is_empty() || name == old {
+            return;
+        }
+        if !vault::valid_name(name) {
+            return self.say(r#"Names cannot start with a dot or contain / \ : * ? " < > | # ^ [ ]"#, cx);
+        }
+        let to = path.with_file_name(if folder { name.to_string() } else { format!("{name}.md") });
+        self.relocate(path, &to, window, cx);
+    }
+
+    /// Moves a note or folder and keeps links and open tabs pointing at it.
+    fn relocate(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all(cx);
+        if from == to || to.starts_with(from) || self.tabs.iter().any(|t| t.dirty) {
+            return;
+        }
+        let moved = |path: &Path| match path.strip_prefix(from) {
+            Ok(rest) if rest.as_os_str().is_empty() => to.to_path_buf(),
+            Ok(rest) => to.join(rest),
+            Err(_) => path.to_path_buf(),
+        };
+        // Work out link edits against the old layout, then move, then write them.
+        let mut scratch = (*self.vault()).clone();
+        let mut edits: HashMap<PathBuf, String> = HashMap::new();
+        for note in self.vault().notes.keys().filter(|p| p.starts_with(from)) {
+            for (path, text) in scratch.relink(note, &moved(note)) {
+                scratch.notes.get_mut(&path).unwrap().text = text.as_str().into();
+                edits.insert(path, text);
+            }
+        }
+        if let Err(error) = self.vault().rename(from, to) {
+            return self.say(format!("{error:#}"), cx);
+        }
+        let count = edits.len();
+        for (path, text) in edits {
+            if let Err(error) = vault::write_atomic(&self.vault().root.join(moved(&path)), &text) {
+                self.say(format!("{error:#}"), cx);
+            }
+        }
+        for tab in &mut self.tabs {
+            for path in tab.path.iter_mut().chain(&mut tab.back).chain(&mut tab.forward) {
+                *path = moved(path);
+            }
+        }
+        self.expanded = self.expanded.iter().map(|p| moved(p)).collect();
+        self.rescan(cx);
+        self.reload_tabs(window, cx);
+        for id in self.tabs.iter().map(|t| t.id).collect::<Vec<_>>() {
+            self.reset_title(id, cx);
+        }
+        if count > 0 {
+            self.say(format!("Updated links in {count} {}", if count == 1 { "note" } else { "notes" }), cx);
+        }
+    }
+
+    fn delete(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all(cx);
+        if let Err(error) = self.vault().trash(path) {
+            return self.say(format!("{error:#}"), cx);
+        }
+        self.rescan(cx);
+        self.reload_tabs(window, cx);
+        self.say(format!("Moved “{}” to .trash in this vault", stem(path)), cx);
+    }
+
+    fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_left(LeftPane::Files, cx);
+        for folder in path.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+            self.expanded.insert(folder.to_path_buf());
+        }
+        self.rebuild_tree();
+        if let Some(row) = self.tree.iter().position(|row| row.path == path) {
+            self.tree_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        let folder = self.vault().folders.contains(&path);
+        let name = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { stem(&path) };
+        let input = cx.new(|cx| {
+            let mut input = Editor::new(Mode::Field, &name, window, cx);
+            input.select_all(cx);
+            input
+        });
+        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            let commit = matches!(event, Event::Submit | Event::Blur);
+            if !commit && !matches!(event, Event::Cancel) {
+                return;
+            }
+            if let Some(renaming) = this.renaming.take() {
+                if commit {
+                    let name = renaming.input.read(cx).text().trim().to_string();
+                    this.rename_to(&renaming.path, &name, window, cx);
+                }
+                if !matches!(event, Event::Blur) {
+                    this.focus_active(window, cx);
+                }
+                cx.notify();
+            }
+        });
+        window.focus(&input.read(cx).focus.clone(), cx);
+        self.renaming = Some(Renaming { path, input, _subscription: subscription });
+        cx.notify();
+    }
+
+    fn show_left(&mut self, pane: LeftPane, cx: &mut Context<Self>) {
+        self.left = Some(pane);
+        self.last_left = pane;
+        cx.notify();
+    }
+
+    // ---- commands ---------------------------------------------------------
+
+    pub fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.picker.take().is_some() {
+            self.focus_active(window, cx);
+        }
+        let folder = self.current_path().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
+        match cmd {
+            Cmd::NewNote => self.new_note(&folder, window, cx),
+            Cmd::NewNoteIn(folder) => self.new_note(&folder, window, cx),
+            Cmd::CreateNamed(name) => self.create_named(&name, false, window, cx),
+            Cmd::NewFolder(parent) if self.has_vault() => {
+                let path = self.vault().free_path(&parent, "New folder", "");
+                match std::fs::create_dir_all(self.vault().root.join(&path)) {
+                    Ok(()) => {
+                        self.rescan(cx);
+                        self.start_rename(path, window, cx);
+                    }
+                    Err(error) => self.say(format!("Could not create the folder: {error}"), cx),
+                }
+            }
+            Cmd::NewTab if self.has_vault() => {
+                if let Some(tab) = self.make_tab(None, window, cx) {
+                    self.tabs.push(tab);
+                    self.activate(self.tabs.len() - 1, window, cx);
+                }
+            }
+            Cmd::CloseTab => self.close(self.active, window, cx),
+            Cmd::NextTab if !self.tabs.is_empty() => {
+                self.activate((self.active + 1) % self.tabs.len(), window, cx)
+            }
+            Cmd::PreviousTab if !self.tabs.is_empty() => {
+                self.activate((self.active + self.tabs.len() - 1) % self.tabs.len(), window, cx)
+            }
+            Cmd::Back => self.step(true, window, cx),
+            Cmd::Forward => self.step(false, window, cx),
+            Cmd::OpenNote(path) => self.open(&path, false, window, cx),
+            Cmd::OpenInNewTab(path) => self.open(&path, true, window, cx),
+            Cmd::OpenVault => {
+                let chosen = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Open vault".into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let chosen = chosen.await;
+                    this.update_in(cx, |this, window, cx| match chosen {
+                        Ok(Ok(Some(paths))) => {
+                            if let Some(root) = paths.into_iter().next() {
+                                this.open_vault(root, window, cx);
+                            }
+                        }
+                        Ok(Err(error)) => this.say(format!("No folder picker available: {error}"), cx),
+                        _ => {}
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Cmd::StarterVault => {
+                let root = std::env::home_dir().unwrap_or_default().join("Rubsidian Notes");
+                match write_starter(&root) {
+                    Ok(()) => {
+                        self.open_vault(root, window, cx);
+                        self.open(Path::new("Welcome.md"), false, window, cx);
+                    }
+                    Err(error) => self.say(format!("Could not create the vault: {error}"), cx),
+                }
+            }
+            Cmd::QuickOpen if self.has_vault() => self.open_picker(true, window, cx),
+            Cmd::Palette => self.open_picker(false, window, cx),
+            Cmd::SearchVault => {
+                self.show_left(LeftPane::Search, cx);
+                self.search.update(cx, |search, cx| search.select_all(cx));
+                window.focus(&self.search.read(cx).focus.clone(), cx);
+            }
+            Cmd::ToggleLeft => self.left = self.left.is_none().then_some(self.last_left),
+            Cmd::ToggleRight => self.right = self.right.is_none().then_some(self.last_right),
+            Cmd::ToggleReading => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    tab.body.update(cx, |body, cx| {
+                        body.reading = !body.reading;
+                        cx.notify();
+                    });
+                }
+            }
+            Cmd::ToggleTheme => {
+                self.settings.light = !self.settings.light;
+                let mono = Theme::get(cx).mono.clone();
+                cx.set_global(Theme::new(!self.settings.light, mono));
+                for tab in &self.tabs {
+                    tab.body.update(cx, |body, cx| body.refresh(cx));
+                }
+                window.refresh();
+                self.settings.save();
+            }
+            Cmd::DailyNote if self.has_vault() => {
+                let name = chrono::Local::now().format("%Y-%m-%d").to_string();
+                match self.vault().resolve(&name) {
+                    Some(path) => self.open(&path, false, window, cx),
+                    None => self.create_named(&name, false, window, cx),
+                }
+            }
+            Cmd::Rename(path) => self.start_rename(path, window, cx),
+            Cmd::RenameCurrent => {
+                if let Some(path) = self.current_path() {
+                    self.start_rename(path, window, cx);
+                }
+            }
+            Cmd::Delete(path) => self.delete(&path, window, cx),
+            Cmd::DeleteCurrent => {
+                if let Some(path) = self.current_path() {
+                    self.delete(&path, window, cx);
+                }
+            }
+            Cmd::CopyLink(path) => {
+                let link = format!("[[{}]]", self.vault().link_text(&path));
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                self.say("Link copied", cx);
+            }
+            Cmd::CollapseAll => {
+                self.expanded.clear();
+                self.rebuild_tree();
+            }
+            Cmd::Save => self.save_all(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn open_picker(&mut self, files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = cx.new(|cx| {
+            let mut query = Editor::new(Mode::Field, "", window, cx);
+            query.placeholder = if files { "Find or create a note" } else { "Run a command" }.into();
+            query
+        });
+        let subscription = cx.subscribe_in(&query, window, |this, _, event, window, cx| {
+            let Some(picker) = &mut this.picker else { return };
+            let count = picker.items.len().max(1);
+            match event {
+                Event::Changed => {
+                    picker.selected = 0;
+                    this.filter_picker(cx);
+                }
+                Event::Next => picker.selected = (picker.selected + 1) % count,
+                Event::Previous => picker.selected = (picker.selected + count - 1) % count,
+                Event::Submit => {
+                    if let Some(item) = picker.items.get(picker.selected) {
+                        let cmd = item.cmd.clone();
+                        this.run(cmd, window, cx);
+                    }
+                }
+                Event::Cancel => {
+                    this.picker = None;
+                    this.focus_active(window, cx);
+                }
+                _ => {}
+            }
+            if let Some(picker) = &this.picker {
+                picker.scroll.scroll_to_item(picker.selected);
+            }
+            cx.notify();
+        });
+        window.focus(&query.read(cx).focus.clone(), cx);
+        self.picker =
+            Some(Picker { files, query, items: vec![], selected: 0, scroll: ScrollHandle::new(), _subscription: subscription });
+        self.filter_picker(cx);
+    }
+
+    fn filter_picker(&mut self, cx: &mut Context<Self>) {
+        let vault = self.vault();
+        let Some(picker) = &mut self.picker else { return };
+        let query = picker.query.read(cx).text().trim().to_string();
+        let mut found: Vec<(i32, PickItem)> = Vec::new();
+        if picker.files {
+            for path in vault.notes.keys() {
+                let label = stem(path);
+                let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                let score = vault::fuzzy(&query, &label)
+                    .or_else(|| Some(vault::fuzzy(&query, &path.to_string_lossy())? - 500));
+                if let Some(score) = score {
+                    found.push((score, PickItem { label, detail: folder, cmd: Cmd::OpenNote(path.clone()) }));
+                }
+            }
+        } else {
+            for (label, cmd) in COMMANDS {
+                if let Some(score) = vault::fuzzy(&query, label) {
+                    let detail = shortcut(cmd).unwrap_or_default();
+                    let score = if query.is_empty() { 0 } else { score };
+                    found.push((score, PickItem { label: label.to_string(), detail, cmd: cmd.clone() }));
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.truncate(60);
+        picker.items = found.into_iter().map(|(_, item)| item).collect();
+        let exact = picker.items.iter().any(|item| item.label.eq_ignore_ascii_case(&query));
+        if picker.files && !query.is_empty() && !exact {
+            let label = format!("Create “{query}”");
+            picker.items.push(PickItem { label, detail: "New note".into(), cmd: Cmd::CreateNamed(query) });
+        }
+        cx.notify();
+    }
+
+    fn open_menu(&mut self, at: Point<Pixels>, items: Vec<(&'static str, &'static str, Cmd)>, cx: &mut Context<Self>) {
+        self.menu = Some(Menu { at, items });
+        cx.notify();
+    }
+
+    fn note_menu(path: &Path) -> Vec<(&'static str, &'static str, Cmd)> {
+        let path = path.to_path_buf();
+        vec![
+            ("plus", "Open in new tab", Cmd::OpenInNewTab(path.clone())),
+            ("link", "Copy link", Cmd::CopyLink(path.clone())),
+            ("pencil", "Rename", Cmd::Rename(path.clone())),
+            ("trash", "Delete", Cmd::Delete(path)),
+        ]
+    }
+
+    fn folder_menu(path: &Path) -> Vec<(&'static str, &'static str, Cmd)> {
+        let path = path.to_path_buf();
+        let mut items = vec![
+            ("square-pen", "New note here", Cmd::NewNoteIn(path.clone())),
+            ("folder-plus", "New folder here", Cmd::NewFolder(path.clone())),
+        ];
+        if !path.as_os_str().is_empty() {
+            items.push(("pencil", "Rename", Cmd::Rename(path.clone())));
+            items.push(("trash", "Delete", Cmd::Delete(path)));
+        }
+        items
+    }
+
+    // ---- rendering --------------------------------------------------------
+
+    fn button(&self, name: &'static str, label: &'static str, on: bool, cmd: Cmd, cx: &Context<Self>) -> Stateful<Div> {
+        let theme = Theme::get(cx);
+        let label = match shortcut(&cmd) {
+            Some(keys) => format!("{label}  {keys}"),
+            None => label.to_string(),
+        };
+        div()
+            .id(SharedString::from(format!("{name}-{label}")))
+            .size(px(28.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .hover(|d| d.bg(theme.hover))
+            .active(|d| d.bg(theme.active))
+            .when(on, |d| d.bg(theme.active))
+            .child(icon(name, 17., if on { theme.text } else { theme.muted }))
+            .tooltip(tip(label))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
+    }
+
+    /// Makes an empty stretch of the top strip move the window.
+    fn drag_area(d: Div) -> Div {
+        d.window_control_area(WindowControlArea::Drag).on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+    }
+
+    fn render_ribbon(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .w(px(44.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .pb_2()
+            .bg(theme.chrome)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                Self::drag_area(div()).w_full().h(px(40.)).flex_none().flex().items_center().justify_center().child(
+                    self.button("panel-left", "Left sidebar", false, Cmd::ToggleLeft, cx),
+                ),
+            )
+            .child(self.button("file", "Open a note", false, Cmd::QuickOpen, cx))
+            .child(self.button("calendar-days", "Today's daily note", false, Cmd::DailyNote, cx))
+            .child(self.button("terminal", "Commands", false, Cmd::Palette, cx))
+            .child(div().flex_1())
+            .child(self.button("folder-input", "Open another vault", false, Cmd::OpenVault, cx))
+            .child(self.button(if theme.dark { "sun" } else { "moon" }, "Light or dark", false, Cmd::ToggleTheme, cx))
+    }
+
+    fn pane_tab(
+        &self,
+        name: &'static str,
+        label: &'static str,
+        on: bool,
+        cx: &Context<Self>,
+        pick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .id(label)
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .hover(|d| d.bg(theme.hover))
+            .when(on, |d| d.bg(theme.active))
+            .child(icon(name, 17., if on { theme.accent } else { theme.muted }))
+            .tooltip(tip(label))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                pick(this, window, cx);
+                cx.notify();
+            }))
+    }
+
+    fn render_left(&self, pane: LeftPane, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let header = Self::drag_area(div())
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(theme.chrome)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(self.pane_tab("files", "Files", pane == LeftPane::Files, cx, |this, _, cx| {
+                this.show_left(LeftPane::Files, cx)
+            }))
+            .child(self.pane_tab("search", "Search", pane == LeftPane::Search, cx, |this, window, cx| {
+                this.run(Cmd::SearchVault, window, cx)
+            }));
+        let here = self.current_path().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
+        div()
+            .relative()
+            .w(px(self.settings.left))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.panel)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(header)
+            .map(|d| match pane {
+                LeftPane::Files => d
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(38.))
+                            .pl_4()
+                            .pr_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .child(self.vault().name()),
+                            )
+                            .child(self.button("square-pen", "New note", false, Cmd::NewNote, cx))
+                            .child(self.button("folder-plus", "New folder", false, Cmd::NewFolder(here), cx))
+                            .child(self.button("chevrons-down-up", "Collapse all", false, Cmd::CollapseAll, cx)),
+                    )
+                    .child(self.render_tree(cx)),
+                LeftPane::Search => d
+                    .child(
+                        div()
+                            .m_2()
+                            .px_2()
+                            .h(px(32.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.bg)
+                            .child(icon("search", 14., theme.faint))
+                            .child(div().flex_1().min_w_0().line_height(px(20.)).child(self.search.clone())),
+                    )
+                    .child(self.render_mentions(&self.results, 0, cx).map(|d| {
+                        let empty = self.results.is_empty() && !self.search.read(cx).text().trim().is_empty();
+                        d.when(empty, |d| d.child(hint("No notes match", theme)))
+                    })),
+            })
+            .child(self.edge(DraggedEdge::Left, cx))
+    }
+
+    fn edge(&self, side: DraggedEdge, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .id(if side == DraggedEdge::Left { "left-edge" } else { "right-edge" })
+            .absolute()
+            .top_0()
+            .h_full()
+            .w(px(6.))
+            .map(|d| if side == DraggedEdge::Left { d.right(px(-3.)) } else { d.left(px(-3.)) })
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|d| d.bg(theme.accent_soft))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drag(side, |_, _, _, cx| cx.new(|_| Label("".into())))
+    }
+
+    fn render_tree(&self, cx: &Context<Self>) -> impl IntoElement {
+        let rows = uniform_list(
+            "tree",
+            self.tree.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.render_tree_row(i, cx)).collect()),
+        )
+        .track_scroll(&self.tree_scroll)
+        .size_full()
+        .px_2();
+        let handle = self.tree_scroll.0.borrow().base_handle.clone();
+        div()
+            .id("tree-area")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                this.open_menu(event.position, Self::folder_menu(Path::new("")), cx)
+            }))
+            .on_drop(cx.listener(|this, dragged: &DraggedPath, window, cx| {
+                this.drop_into(&dragged.0, Path::new(""), window, cx)
+            }))
+            .child(rows)
+            .child(scrollbar(handle, self.grabs[0].clone()))
+    }
+
+    fn drop_into(&mut self, path: &Path, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let to = folder.join(path.file_name().unwrap_or_default());
+        self.relocate(path, &to, window, cx);
+    }
+
+    fn render_tree_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let TreeRow { path, folder, depth } = &self.tree[index];
+        let (folder, depth) = (*folder, *depth);
+        let current = !folder && self.current_path().as_ref() == Some(path);
+        let open = folder && self.expanded.contains(path);
+        let name = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { stem(path) };
+        let renaming = self.renaming.as_ref().filter(|r| r.path == *path).map(|r| r.input.clone());
+        let label = match &renaming {
+            Some(input) => div()
+                .flex_1()
+                .min_w_0()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.accent)
+                .bg(theme.bg)
+                .text_color(theme.text)
+                .child(input.clone()),
+            None => div().flex_1().min_w_0().truncate().child(name.clone()),
+        };
+        let menu = if folder { Self::folder_menu(path) } else { Self::note_menu(path) };
+        let home = if folder { path.clone() } else { path.parent().unwrap_or(Path::new("")).to_path_buf() };
+        let (clicked, middle) = (path.clone(), path.clone());
+        div()
+            .id(index)
+            .w_full()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pr_2()
+            .rounded_md()
+            .text_size(px(13.5))
+            .line_height(px(20.))
+            .text_color(if current { theme.text } else { theme.muted })
+            .when(current, |d| d.bg(theme.accent_soft))
+            .hover(|d| if current { d } else { d.bg(theme.hover).text_color(theme.text) })
+            .children((0..depth).map(|_| {
+                div().w(px(16.)).h_full().flex_none().pl(px(11.)).child(div().w(px(1.)).h_full().bg(theme.border))
+            }))
+            .child(div().w(px(20.)).flex_none().flex().justify_center().when(folder, |d| {
+                d.child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., theme.faint))
+            }))
+            .child(label)
+            .when(renaming.is_none(), |d| {
+                d.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if folder {
+                        if !this.expanded.remove(&clicked) {
+                            this.expanded.insert(clicked.clone());
+                        }
+                        this.rebuild_tree();
+                        cx.notify();
+                    } else {
+                        this.open(&clicked, event.modifiers().secondary(cx), window, cx);
+                    }
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+                    if !folder {
+                        this.open(&middle, true, window, cx);
+                    }
+                }))
+                .on_drag(DraggedPath(path.clone()), move |_, _, _, cx| cx.new(|_| Label(name.clone().into())))
+            })
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_menu(event.position, menu.clone(), cx);
+            }))
+            .when(folder, |d| d.drag_over::<DraggedPath>(move |d, _, _, _| d.bg(theme.accent_soft)))
+            .on_drop(cx.listener(move |this, dragged: &DraggedPath, window, cx| {
+                cx.stop_propagation();
+                this.drop_into(&dragged.0, &home, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Search results and backlinks: snippets grouped by note.
+    fn render_mentions(&self, mentions: &[Mention], slot: usize, cx: &Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let mut list = div()
+            .id(("mentions", slot))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.side_scroll[slot])
+            .px_2()
+            .pb_8()
+            .flex()
+            .flex_col();
+        let mut previous: Option<&Path> = None;
+        for (i, mention) in mentions.iter().enumerate() {
+            let (path, offset) = (mention.path.clone(), mention.offset);
+            let go = cx.listener(move |this, _: &ClickEvent, window, cx| this.open_at(&path, offset, window, cx));
+            if previous != Some(&mention.path) {
+                let count = mentions[i..].iter().take_while(|m| m.path == mention.path).count();
+                list = list.child(
+                    div()
+                        .id(("note", i))
+                        .flex_none()
+                        .mt_2()
+                        .px_2()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_md()
+                        .text_size(px(13.5))
+                        .text_color(theme.text)
+                        .hover(|d| d.bg(theme.hover))
+                        .child(div().flex_1().min_w_0().truncate().child(stem(&mention.path)))
+                        .child(div().text_size(px(11.)).text_color(theme.faint).child(count.to_string()))
+                        .on_click({
+                            let path = mention.path.clone();
+                            cx.listener(move |this, _, window, cx| this.open(&path, false, window, cx))
+                        }),
+                );
+                previous = Some(&mention.path);
+            }
+            if mention.snippet.is_empty() {
+                continue;
+            }
+            let mark = HighlightStyle {
+                background_color: Some(theme.highlight),
+                color: Some(theme.text),
+                ..Default::default()
+            };
+            list = list.child(
+                div()
+                    .id(("hit", i))
+                    .flex_none()
+                    .mt_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.bg)
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(theme.muted)
+                    .hover(|d| d.border_color(theme.faint))
+                    .child(StyledText::new(mention.snippet.clone()).with_highlights([(mention.hit.clone(), mark)]))
+                    .on_click(go),
+            );
+        }
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .when(!mentions.is_empty(), |d| {
+                d.child(scrollbar(self.side_scroll[slot].clone(), self.grabs[slot + 1].clone()))
+            })
+    }
+
+    fn render_right(&self, pane: RightPane, client: bool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let pick = |pane| {
+            move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                this.right = Some(pane);
+                this.last_right = pane;
+            }
+        };
+        let count = self.backlinks.len();
+        let title = match pane {
+            RightPane::Backlinks if count == 1 => "1 link to this note".to_string(),
+            RightPane::Backlinks => format!("{count} links to this note"),
+            RightPane::Outline => "Outline".to_string(),
+        };
+        let shallowest = self.outline.iter().map(|(_, level, _)| *level).min().unwrap_or(1);
+        div()
+            .relative()
+            .w(px(self.settings.right))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.panel)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                Self::drag_area(div())
+                    .h(px(40.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .bg(theme.chrome)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(self.pane_tab("link", "Backlinks", pane == RightPane::Backlinks, cx, pick(RightPane::Backlinks)))
+                    .child(self.pane_tab("list", "Outline", pane == RightPane::Outline, cx, pick(RightPane::Outline)))
+                    .child(div().flex_1())
+                    .child(self.button("panel-right", "Right sidebar", false, Cmd::ToggleRight, cx))
+                    .when(client, |d| d.child(self.window_buttons(cx))),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted)
+                    .child(title),
+            )
+            .child(match pane {
+                RightPane::Backlinks => self.render_mentions(&self.backlinks, 1, cx),
+                RightPane::Outline => div().flex_1().min_h_0().child(
+                    div()
+                        .id("outline")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .px_2()
+                        .pb_8()
+                        .when(self.outline.is_empty(), |d| d.child(hint("Headings will show up here", theme)))
+                        .children(self.outline.iter().map(|(line, level, title)| {
+                            let line = *line;
+                            div()
+                                .id(("heading", line))
+                                .h(px(27.))
+                                .flex()
+                                .items_center()
+                                .pr_2()
+                                .pl(px(8. + (level - shallowest) as f32 * 16.))
+                                .rounded_md()
+                                .text_size(px(13.5))
+                                .text_color(theme.muted)
+                                .hover(|d| d.bg(theme.hover).text_color(theme.text))
+                                .child(div().truncate().child(title.clone()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(tab) = this.tabs.get(this.active) {
+                                        tab.body.update(cx, |body, cx| body.jump_to_line(line, cx));
+                                        this.focus_active(window, cx);
+                                    }
+                                }))
+                        })),
+                ),
+            })
+            .child(self.edge(DraggedEdge::Right, cx))
+    }
+
+    fn window_buttons(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let button = |name: &'static str, danger: bool| {
+            div()
+                .id(SharedString::from(format!("window-{name}")))
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .hover(|d| d.bg(if danger { theme.danger.opacity(0.35) } else { theme.hover }))
+                .child(icon(name, if name == "square" { 13. } else { 16. }, theme.muted))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        div()
+            .flex()
+            .flex_none()
+            .ml_1()
+            .child(button("minus", false).on_click(|_, window, _| window.minimize_window()))
+            .child(button("square", false).on_click(|_, window, _| window.zoom_window()))
+            .child(button("x", true).on_click(cx.listener(|this, _, _, cx| {
+                this.save_all(cx);
+                if !this.tabs.iter().any(|t| t.dirty) {
+                    cx.quit();
+                }
+            })))
+    }
+
+    fn render_tabs(&self, client: bool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .items_end()
+            .pl_2()
+            .bg(theme.chrome)
+            .border_b_1()
+            .border_color(theme.border)
+            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                let on = i == self.active;
+                let name = tab.path.as_deref().map(stem).unwrap_or("New tab".into());
+                div()
+                    .id(("tab", tab.id))
+                    .group("tab")
+                    .h(px(34.))
+                    .min_w(px(60.))
+                    .max_w(px(200.))
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_3()
+                    .pr_1()
+                    .mb(px(-1.))
+                    .rounded_t_lg()
+                    .border_1()
+                    .border_b_0()
+                    .text_size(px(13.))
+                    .map(|d| match on {
+                        true => d.bg(theme.bg).border_color(theme.border).text_color(theme.text),
+                        false => d
+                            .border_color(transparent_black())
+                            .text_color(theme.muted)
+                            .hover(|d| d.bg(theme.hover)),
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .id("close")
+                            .size(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .when(!on, |d| d.invisible().group_hover("tab", |d| d.visible()))
+                            .hover(|d| d.bg(theme.active))
+                            .child(icon("x", 13., theme.muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close(i, window, cx)
+                            })),
+                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                        this.activate(i, window, cx)
+                    }))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+                        this.close(i, window, cx)
+                    }))
+            }))
+            .child(
+                div().h_full().flex().items_center().px_1().child(self.button("plus", "New tab", false, Cmd::NewTab, cx)),
+            )
+            .child(
+                Self::drag_area(div()).flex_1().min_w(px(40.)).h_full().flex().items_center().justify_end().pr_2().when(
+                    self.right.is_none(),
+                    |d| {
+                        d.child(self.button("panel-right", "Right sidebar", false, Cmd::ToggleRight, cx))
+                            .when(client, |d| d.child(self.window_buttons(cx)))
+                    },
+                ),
+            )
+    }
+
+    fn render_note(&self, tab: &Tab, path: &Path, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let body = tab.body.read(cx);
+        let (reading, scroll, grab) = (body.reading, body.scroll.clone(), body.grab.clone());
+        let nav = |name, label, cmd, usable: bool| self.button(name, label, false, cmd, cx).when(!usable, |d| d.opacity(0.4));
+        let folder = path.parent().map(|p| p.to_string_lossy().replace('/', " / ")).filter(|p| !p.is_empty());
+        let menu = Self::note_menu(path);
+        let (words, chars) = self.stats;
+        let links = self.backlinks.len();
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let editor = tab.body.clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(40.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .child(nav("arrow-left", "Back", Cmd::Back, !tab.back.is_empty()))
+                    .child(nav("arrow-right", "Forward", Cmd::Forward, !tab.forward.is_empty()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(theme.faint)
+                            .children(folder.map(|f| div().truncate().child(format!("{f} / "))))
+                            .child(div().truncate().text_color(theme.muted).child(stem(path))),
+                    )
+                    .child(if reading {
+                        self.button("pen-line", "Edit", false, Cmd::ToggleReading, cx)
+                    } else {
+                        self.button("book-open", "Read", false, Cmd::ToggleReading, cx)
+                    })
+                    .child(
+                        self.pane_tab("ellipsis-vertical", "More", false, cx, move |this, window, _| {
+                            let at = window.mouse_position();
+                            this.menu = Some(Menu { at, items: menu.clone() });
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id(("note", tab.id))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .cursor(CursorStyle::IBeam)
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                // The empty space around the text belongs to the text.
+                                editor.update(cx, |editor, cx| {
+                                    window.focus(&editor.focus, cx);
+                                    let end = editor.text().len();
+                                    if !editor.reading {
+                                        editor.jump(end, cx);
+                                    }
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .mx_auto()
+                                    .w_full()
+                                    .max_w(px(780.))
+                                    .px(px(40.))
+                                    .pt(px(28.))
+                                    .pb(px(220.))
+                                    .child(
+                                        div()
+                                            .mb_4()
+                                            .text_size(px(30.))
+                                            .line_height(px(40.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(tab.title.clone()),
+                                    )
+                                    .child(tab.body.clone()),
+                            ),
+                    )
+                    .child(scrollbar(scroll.clone(), grab)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .h(px(26.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .rounded_tl_lg()
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .bg(theme.panel)
+                    .text_size(px(12.))
+                    .text_color(theme.muted)
+                    .child(plural(links, "backlink"))
+                    .child(plural(words, "word"))
+                    .child(plural(chars, "character")),
+            )
+    }
+
+    fn render_blank(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let known = self.has_vault();
+        let row = |name: &'static str, label: &'static str, cmd: Cmd| {
+            div()
+                .id(label)
+                .w(px(280.))
+                .h(px(36.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .rounded_md()
+                .text_color(theme.text)
+                .hover(|d| d.bg(theme.hover))
+                .child(icon(name, 16., theme.accent))
+                .child(div().flex_1().child(label))
+                .children(shortcut(&cmd).map(|k| div().text_size(px(12.)).text_color(theme.faint).child(k)))
+                .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .text_size(px(14.))
+            .child(icon("logo", 56., theme.accent))
+            .child(
+                div().mt_3().mb_4().text_color(theme.muted).child(if known {
+                    "Pick a note on the left, or start one"
+                } else {
+                    "A vault is a folder of Markdown notes"
+                }),
+            )
+            .map(|d| match known {
+                true => d
+                    .child(row("square-pen", "Create a note", Cmd::NewNote))
+                    .child(row("search", "Open a note", Cmd::QuickOpen))
+                    .child(row("calendar-days", "Today's note", Cmd::DailyNote)),
+                false => d
+                    .child(row("folder-open", "Open a folder", Cmd::OpenVault))
+                    .child(row("lightbulb", "Create a starter vault", Cmd::StarterVault)),
+            })
+    }
+
+    fn render_picker(&self, picker: &Picker, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .id("picker-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme.shadow.opacity(0.35))
+            .flex()
+            .justify_center()
+            .items_start()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.picker = None;
+                this.focus_active(window, cx);
+                window.prevent_default();
+            }))
+            .child(
+                div()
+                    .id("picker")
+                    .occlude()
+                    .mt(px(90.))
+                    .w(px(600.))
+                    .max_h(px(440.))
+                    .flex()
+                    .flex_col()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.raised)
+                    .shadow(vec![popup_shadow(theme)])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .text_size(px(16.))
+                            .line_height(px(24.))
+                            .child(picker.query.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("picker-items")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&picker.scroll)
+                            .p_2()
+                            .text_size(px(14.))
+                            .children(picker.items.iter().enumerate().map(|(i, item)| {
+                                let cmd = item.cmd.clone();
+                                div()
+                                    .id(i)
+                                    .h(px(34.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .rounded_md()
+                                    .when(i == picker.selected, |d| d.bg(theme.accent_soft))
+                                    .hover(|d| d.bg(theme.hover))
+                                    .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+                                    .child(
+                                        div().text_size(px(12.)).text_color(theme.faint).child(item.detail.clone()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
+                            })),
+                    ),
+            )
+    }
+
+    fn render_menu(&self, menu: &Menu, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        deferred(
+            anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .occlude()
+                    .w(px(190.))
+                    .p_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.raised)
+                    .shadow(vec![popup_shadow(theme)])
+                    .text_size(px(13.5))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    }))
+                    .children(menu.items.iter().map(|(name, label, cmd)| {
+                        let cmd = cmd.clone();
+                        let color = if *name == "trash" { theme.danger } else { theme.text };
+                        div()
+                            .id(*label)
+                            .h(px(30.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .text_color(color)
+                            .hover(|d| d.bg(theme.hover))
+                            .child(icon(name, 15., if *name == "trash" { color } else { theme.muted }))
+                            .child(*label)
+                            .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
+                    })),
+            ),
+        )
+        .with_priority(2)
+    }
+}
+
+fn hint(text: &'static str, theme: &Theme) -> Div {
+    div().px_2().py_1().text_size(px(13.)).text_color(theme.faint).child(text)
+}
+
+fn write_starter(root: &Path) -> anyhow::Result<()> {
+    let notes = [
+        ("Welcome.md", include_str!("../sample-vault/Welcome.md")),
+        ("Reference/Formatting.md", include_str!("../sample-vault/Reference/Formatting.md")),
+        ("Ideas/Garden plan.md", include_str!("../sample-vault/Ideas/Garden plan.md")),
+    ];
+    std::fs::create_dir_all(root)?;
+    let vault = Vault { root: root.to_path_buf(), ..Default::default() };
+    for (path, text) in notes {
+        if !root.join(path).exists() {
+            vault.create_note(Path::new(path), text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Invisible strips along the window border for resizing without a system frame.
+fn resize_edges() -> impl Iterator<Item = Div> {
+    use CursorStyle::*;
+    let strip = |edge: ResizeEdge, cursor: CursorStyle| {
+        div().absolute().occlude().cursor(cursor).on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            window.start_window_resize(edge);
+        })
+    };
+    let (thin, corner) = (px(4.), px(10.));
+    [
+        strip(ResizeEdge::Top, ResizeUpDown).top_0().left_0().right_0().h(thin),
+        strip(ResizeEdge::Bottom, ResizeUpDown).bottom_0().left_0().right_0().h(thin),
+        strip(ResizeEdge::Left, ResizeLeftRight).left_0().top_0().bottom_0().w(thin),
+        strip(ResizeEdge::Right, ResizeLeftRight).right_0().top_0().bottom_0().w(thin),
+        strip(ResizeEdge::TopLeft, ResizeUpLeftDownRight).top_0().left_0().size(corner),
+        strip(ResizeEdge::TopRight, ResizeUpRightDownLeft).top_0().right_0().size(corner),
+        strip(ResizeEdge::BottomLeft, ResizeUpRightDownLeft).bottom_0().left_0().size(corner),
+        strip(ResizeEdge::BottomRight, ResizeUpLeftDownRight).bottom_0().right_0().size(corner),
+    ]
+    .into_iter()
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let client = matches!(window.window_decorations(), Decorations::Client { .. });
+        let floating = matches!(window.window_decorations(), Decorations::Client { tiling } if !tiling.is_tiled())
+            && !window.is_maximized();
+        let known = self.has_vault();
+        let content = match self.tabs.get(self.active) {
+            Some(tab) if tab.path.is_some() => {
+                self.render_note(tab, tab.path.as_deref().unwrap(), cx).into_any_element()
+            }
+            _ => self.render_blank(cx).into_any_element(),
+        };
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.bg)
+            .child(self.render_tabs(client, cx))
+            .child(content);
+        div()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, Run(cmd): &Run, window, cx| this.run(cmd.clone(), window, cx)))
+            .relative()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            .font_family(UI_FONT)
+            .text_size(px(14.))
+            .text_color(theme.text)
+            .bg(theme.bg)
+            .when(floating, |d| d.rounded_lg().border_1().border_color(theme.border))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedEdge>, window, cx| {
+                let x = f32::from(event.event.position.x);
+                let width = f32::from(window.viewport_size().width);
+                match event.drag(cx) {
+                    DraggedEdge::Left => this.settings.left = (x - 44.).clamp(180., 480.),
+                    DraggedEdge::Right => this.settings.right = (width - x).clamp(200., 480.),
+                }
+                cx.notify();
+            }))
+            .child(self.render_ribbon(cx))
+            .children(self.left.filter(|_| known).map(|pane| self.render_left(pane, cx)))
+            .child(main)
+            .children(self.right.filter(|_| known).map(|pane| self.render_right(pane, client, cx)))
+            .when(floating, |d| d.children(resize_edges()))
+            .children(self.toast.clone().map(|text| {
+                div()
+                    .absolute()
+                    .top(px(52.))
+                    .right(px(16.))
+                    .max_w(px(360.))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.raised)
+                    .shadow(vec![popup_shadow(&theme)])
+                    .text_size(px(13.))
+                    .child(text)
+            }))
+            .children(self.picker.as_ref().map(|picker| self.render_picker(picker, cx)))
+            .children(self.menu.as_ref().map(|menu| self.render_menu(menu, cx)))
+    }
+}
+
+/// Everything a window needs before it opens.
+pub fn init(cx: &mut App) {
+    cx.text_system().add_fonts(crate::assets::fonts()).expect("bundled fonts load");
+    crate::editor::bind_keys(cx);
+    bind_keys(cx);
+}

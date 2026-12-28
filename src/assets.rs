@@ -1,0 +1,44 @@
+use anyhow::Result;
+use gpui::{AssetSource, SharedString};
+use std::borrow::Cow;
+
+macro_rules! icons {
+    ($($name:literal),* $(,)?) => {
+        const ICONS: &[(&str, &[u8])] = &[
+            $((concat!("icons/", $name, ".svg"),
+               include_bytes!(concat!("../assets/icons/", $name, ".svg")))),*
+        ];
+    };
+}
+
+icons!(
+    "arrow-left", "arrow-right", "book-open", "calendar-days", "check", "chevron-down",
+    "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "copy",
+    "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
+    "folder-open", "folder-plus", "info", "lightbulb", "link", "list", "logo", "minus", "moon",
+    "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "search", "square",
+    "square-pen", "sun", "terminal", "trash", "triangle-alert", "x",
+);
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS.iter().find(|(p, _)| *p == path).map(|(_, data)| Cow::Borrowed(*data)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(ICONS.iter().filter(|(p, _)| p.starts_with(path)).map(|(p, _)| (*p).into()).collect())
+    }
+}
+
+pub fn fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-Bold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-Italic.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-SemiBoldItalic.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-BoldItalic.ttf")),
+    ]
+}

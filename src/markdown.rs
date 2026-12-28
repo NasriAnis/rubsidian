@@ -1,0 +1,757 @@
+//! Line-oriented Markdown: turns one source line into what is displayed, plus the
+//! mapping between source and displayed byte offsets that editing needs.
+use std::ops::Range;
+use std::rc::Rc;
+
+/// Text style bits, one set per displayed byte.
+pub mod flag {
+    pub const BOLD: u16 = 1;
+    pub const ITALIC: u16 = 1 << 1;
+    pub const STRIKE: u16 = 1 << 2;
+    pub const CODE: u16 = 1 << 3;
+    pub const MARK: u16 = 1 << 4;
+    pub const LINK: u16 = 1 << 5;
+    pub const MISSING: u16 = 1 << 6;
+    pub const TAG: u16 = 1 << 7;
+    pub const SYNTAX: u16 = 1 << 8;
+    pub const MONO: u16 = 1 << 9;
+    pub const KEYWORD: u16 = 1 << 10;
+    pub const STRING: u16 = 1 << 11;
+    pub const COMMENT: u16 = 1 << 12;
+    pub const NUMBER: u16 = 1 << 13;
+    pub const MUTED: u16 = 1 << 14;
+}
+use flag::*;
+
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub enum Block {
+    Normal,
+    Front,
+    Code { lang: Rc<str> },
+    /// Displayed width of each column, in characters.
+    Table { widths: Rc<Vec<usize>> },
+    Quote { callout: Option<Rc<str>> },
+}
+
+/// What the lines around a line say about it.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct Context {
+    pub block: Block,
+    /// Lines of the enclosing block.
+    pub group: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Marker {
+    Bullet,
+    Number(String),
+    /// Whether it is ticked, and the source offset of the character between the brackets.
+    Task(bool, usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Text,
+    Heading(usize),
+    Rule,
+    Code,
+    Fence,
+    Front,
+    TableRow { header: bool },
+    TableRule,
+    Image(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Note(String),
+    Url(String),
+    Tag(String),
+}
+
+#[derive(Debug)]
+pub struct Link {
+    pub shown: Range<usize>,
+    pub target: Target,
+    /// The Markdown around it is visible, so a plain click should place the caret.
+    pub revealed: bool,
+}
+
+#[derive(Debug)]
+pub struct Line {
+    pub kind: Kind,
+    pub quote: usize,
+    pub level: usize,
+    pub marker: Option<Marker>,
+    pub text: String,
+    /// `(byte length, flags)` covering `text`.
+    pub runs: Vec<(usize, u16)>,
+    pub links: Vec<Link>,
+    to_source: Vec<usize>,
+    to_shown: Vec<usize>,
+}
+
+impl Line {
+    pub fn to_source(&self, shown: usize) -> usize {
+        self.to_source[shown.min(self.to_source.len() - 1)]
+    }
+
+    pub fn to_shown(&self, source: usize) -> usize {
+        self.to_shown[source.min(self.to_shown.len() - 1)]
+    }
+
+    /// First source offset that is part of the displayed text.
+    pub fn content_start(&self) -> usize {
+        self.to_source[0]
+    }
+}
+
+pub fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect()
+}
+
+fn fence(line: &str) -> Option<(char, usize)> {
+    let line = line.trim_start();
+    let c = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = line.chars().take_while(|x| *x == c).count();
+    (n >= 3 && !(c == '`' && line[n..].contains('`'))).then_some((c, n))
+}
+
+fn is_table_rule(line: &str) -> bool {
+    line.contains('-') && line.contains('|') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// Trimmed source ranges of a table row's cells.
+fn cells(line: &str) -> Vec<Range<usize>> {
+    let mut edges = Vec::new();
+    let (mut escaped, mut depth) = (false, 0);
+    let bytes = line.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'\\' if !escaped => {
+                escaped = true;
+                continue;
+            }
+            b'[' if bytes.get(i + 1) == Some(&b'[') => depth = 1,
+            b']' => depth = 0,
+            b'|' if !escaped && depth == 0 => edges.push(i),
+            _ => {}
+        }
+        escaped = false;
+    }
+    let mut start = 0;
+    let mut out = Vec::new();
+    for edge in edges.into_iter().chain([line.len()]) {
+        let raw = &line[start..edge];
+        let outer = (start == 0 || edge == line.len()) && raw.trim().is_empty();
+        if !outer {
+            let from = start + raw.len() - raw.trim_start().len();
+            out.push(from.min(edge)..from + raw.trim().len());
+        }
+        start = edge + 1;
+    }
+    out
+}
+
+pub fn contexts(text: &str) -> Vec<Context> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<Context> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let mut end = i + 1;
+        let block = if i == 0
+            && line == "---"
+            && let Some(close) = lines[1..].iter().position(|l| *l == "---")
+        {
+            end = close + 2;
+            Block::Front
+        } else if let Some((c, n)) = fence(line) {
+            while end < lines.len() {
+                end += 1;
+                let l = lines[end - 1].trim();
+                if l.len() >= n && l.chars().all(|x| x == c) {
+                    break;
+                }
+            }
+            let lang = line.trim_start().trim_start_matches(c).split_whitespace().next();
+            Block::Code { lang: lang.unwrap_or("").into() }
+        } else if line.contains('|') && lines.get(i + 1).is_some_and(|l| is_table_rule(l)) {
+            while end < lines.len() && lines[end].contains('|') {
+                end += 1;
+            }
+            let mut widths = vec![0; cells(line).len()];
+            for row in lines[i..end].iter().enumerate().filter(|(n, _)| *n != 1).map(|(_, l)| l) {
+                for (cell, width) in cells(row).into_iter().zip(&mut widths) {
+                    let mut b = Builder::new(row, None);
+                    b.inline(cell, 0, &|_| true);
+                    *width = (*width).max(b.text.chars().count());
+                }
+            }
+            Block::Table { widths: Rc::new(widths) }
+        } else if line.trim_start().starts_with('>') {
+            while end < lines.len() && lines[end].trim_start().starts_with('>') {
+                end += 1;
+            }
+            Block::Quote { callout: callout(line).map(|(kind, _)| kind.to_lowercase().into()) }
+        } else {
+            Block::Normal
+        };
+        for _ in i..end {
+            out.push(Context { block: block.clone(), group: i..end });
+        }
+        i = end;
+    }
+    out
+}
+
+/// `> [!kind] Title` gives the kind and where the title starts.
+fn callout(line: &str) -> Option<(&str, usize)> {
+    let at = line.find('>')? + 1;
+    let at = at + line[at..].len() - line[at..].trim_start().len();
+    let rest = line[at..].strip_prefix("[!")?;
+    let len = rest.find(']')?;
+    let after = &rest[len + 1..];
+    let title = after.trim_start_matches(['+', '-']).trim_start();
+    Some((&rest[..len], line.len() - title.len()))
+}
+
+/// Outline entries: `(line, level, title)`.
+pub fn headings(text: &str) -> Vec<(usize, usize, String)> {
+    text.split('\n')
+        .zip(contexts(text))
+        .enumerate()
+        .filter(|(_, (_, c))| c.block == Block::Normal)
+        .filter_map(|(i, (line, _))| {
+            let level = heading(line)?;
+            let mut b = Builder::new(line, None);
+            b.inline(level + 1..line.trim_end().len().max(level + 1), 0, &|_| true);
+            Some((i, level, b.text.trim().to_string()))
+        })
+        .collect()
+}
+
+fn heading(line: &str) -> Option<usize> {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    ((1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ')).then_some(level)
+}
+
+/// Length of a list marker (with its trailing space) at the start of `s`.
+fn list_marker(s: &str) -> Option<(Marker, usize)> {
+    let b = s.as_bytes();
+    if matches!(b.first(), Some(b'-' | b'*' | b'+')) && b.get(1) == Some(&b' ') {
+        if b.get(2) == Some(&b'[') && b.get(4) == Some(&b']') && b.get(5) == Some(&b' ') {
+            return Some((Marker::Task(b[3] != b' ', 3), 6));
+        }
+        return Some((Marker::Bullet, 2));
+    }
+    let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=9).contains(&n) && matches!(b.get(n), Some(b'.' | b')')) && b.get(n + 1) == Some(&b' ') {
+        return Some((Marker::Number(s[..n + 1].to_string()), n + 2));
+    }
+    None
+}
+
+/// What pressing Enter at the end of `line` should repeat: the prefix for the new
+/// line, and whether the current item is empty (Enter then ends the list).
+pub fn continuation(line: &str) -> Option<(String, bool)> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    if let Some((marker, len)) = list_marker(rest) {
+        let next = match marker {
+            Marker::Bullet => rest[..2].to_string(),
+            Marker::Task(..) => format!("{} [ ] ", &rest[..1]),
+            Marker::Number(n) => {
+                let (num, dot) = n.split_at(n.len() - 1);
+                format!("{}{dot} ", num.parse::<u32>().unwrap_or(0) + 1)
+            }
+        };
+        return Some((format!("{}{next}", &line[..indent]), rest[len..].trim().is_empty()));
+    }
+    let quote = rest.starts_with('>').then(|| rest.trim_start_matches(['>', ' ']))?;
+    Some((line[..line.len() - quote.len()].to_string(), quote.is_empty()))
+}
+
+pub fn image_target(line: &str) -> Option<String> {
+    let line = line.trim();
+    let target = if let Some(inner) = line.strip_prefix("![[").and_then(|l| l.strip_suffix("]]")) {
+        inner.split('|').next()?
+    } else {
+        let rest = line.strip_prefix("![")?.strip_suffix(')')?;
+        rest.split_once("](")?.1
+    };
+    let ext = target.rsplit('.').next()?.to_lowercase();
+    (!target.contains("]]") && ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()))
+        .then(|| target.to_string())
+}
+
+/// `selection` is the caret or selection in line offsets; Markdown it touches is shown
+/// raw. `group_active` says whether it is anywhere in the enclosing block.
+pub fn parse(
+    src: &str,
+    index: usize,
+    ctx: &Context,
+    selection: Option<Range<usize>>,
+    group_active: bool,
+    exists: &dyn Fn(&str) -> bool,
+) -> Line {
+    let mut b = Builder::new(src, selection.clone());
+    let mut line_kind = Kind::Text;
+    let (mut quote, mut level, mut marker) = (0, 0, None);
+    let end = src.len();
+    match &ctx.block {
+        Block::Front => {
+            line_kind = Kind::Front;
+            let edge = index == ctx.group.start || index + 1 == ctx.group.end;
+            if edge {
+                line_kind = Kind::Fence;
+                if group_active {
+                    b.emit(0..end, SYNTAX | MONO);
+                }
+            } else if let Some(colon) = src.find(':').filter(|_| !src.starts_with([' ', '-'])) {
+                b.emit(0..colon + 1, MUTED);
+                b.emit(colon + 1..end, 0);
+            } else {
+                b.emit(0..end, 0);
+            }
+        }
+        Block::Code { lang } => {
+            let closes = index + 1 == ctx.group.end && index > ctx.group.start && fence(src).is_some();
+            if index == ctx.group.start || closes {
+                line_kind = Kind::Fence;
+                if group_active {
+                    b.emit(0..end, SYNTAX | MONO);
+                }
+            } else {
+                line_kind = Kind::Code;
+                b.code(lang);
+            }
+        }
+        Block::Table { .. } if group_active => {
+            b.inline(0..end, MONO, exists);
+        }
+        Block::Table { widths } => {
+            let row = index - ctx.group.start;
+            if row == 1 {
+                line_kind = Kind::TableRule;
+            } else {
+                line_kind = Kind::TableRow { header: row == 0 };
+                let cells = cells(src);
+                for (column, width) in widths.iter().enumerate() {
+                    let cell = cells.get(column).cloned().unwrap_or(end..end);
+                    b.insert("  ", cell.start, MONO);
+                    let before = b.text.chars().count();
+                    b.inline(cell.clone(), MONO | if row == 0 { BOLD } else { 0 }, exists);
+                    let used = b.text.chars().count() - before;
+                    b.insert(&" ".repeat(width.saturating_sub(used) + 1), cell.end, MONO);
+                }
+            }
+        }
+        Block::Normal | Block::Quote { .. } => {
+            let mut at = 0;
+            while let Some(gt) = src[at..].find('>').filter(|i| src[at..at + i].trim().is_empty()) {
+                at += gt + 1;
+                quote += 1;
+            }
+            if quote > 0 {
+                at += src[at..].starts_with(' ') as usize;
+            }
+            // Raw prefixes only show while the caret is inside them.
+            let inside = |r: &Range<usize>| {
+                selection.as_ref().is_some_and(|s| s.start < r.end && s.end >= r.start)
+            };
+            if quote > 0 && inside(&(0..at)) {
+                b.emit(0..at, SYNTAX);
+            }
+            let title = (quote > 0 && index == ctx.group.start).then(|| callout(src)).flatten();
+            let body = &src[at..];
+            let indent = body.len() - body.trim_start().len();
+            if let Some((kind, start)) = title {
+                if inside(&(0..start)) || selection.as_ref().is_some_and(|s| s.start == start && start == end) {
+                    b.emit(at..start, SYNTAX);
+                } else if start == end {
+                    let mut name = kind.to_lowercase();
+                    if let Some(first) = name.get_mut(0..1) {
+                        first.make_ascii_uppercase();
+                    }
+                    b.insert(&name, end, BOLD);
+                }
+                b.inline(start..end, BOLD, exists);
+            } else if let Some(depth) = heading(body) {
+                line_kind = Kind::Heading(depth);
+                let start = at + depth + 1;
+                if selection.as_ref().is_some_and(|s| s.end >= at) {
+                    b.emit(at..start, SYNTAX | BOLD);
+                }
+                b.inline(start..end, BOLD, exists);
+            } else if quote == 0 && {
+                let bare: String = src.split_whitespace().collect();
+                bare.len() >= 3 && ["-", "*", "_"].iter().any(|c| bare.trim_matches(|x| c.contains(x)).is_empty())
+            } {
+                if selection.is_some() {
+                    b.emit(0..end, SYNTAX);
+                } else {
+                    line_kind = Kind::Rule;
+                }
+            } else if let Some((mut m, len)) = list_marker(&body[indent..]) {
+                let start = at + indent + len;
+                let columns: usize = body[..indent].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+                level = columns.div_ceil(4).max(columns / 2 * (columns < 4) as usize);
+                let mut done = false;
+                if let Marker::Task(ticked, offset) = &mut m {
+                    *offset += at + indent;
+                    done = *ticked;
+                }
+                if inside(&(at..start)) {
+                    b.emit(at..start, SYNTAX);
+                } else {
+                    marker = Some(m);
+                }
+                b.inline(start..end, if done { STRIKE | MUTED } else { 0 }, exists);
+            } else if let Some(target) = image_target(src).filter(|_| selection.is_none()) {
+                line_kind = Kind::Image(target);
+            } else {
+                b.inline(at..end, 0, exists);
+            }
+        }
+    }
+    b.finish(line_kind, quote, level, marker)
+}
+
+/// Unstyled text, for single-line fields.
+pub fn plain(src: &str) -> Line {
+    let mut b = Builder::new(src, None);
+    b.emit(0..src.len(), 0);
+    b.finish(Kind::Text, 0, 0, None)
+}
+
+struct Builder<'a> {
+    src: &'a str,
+    selection: Option<Range<usize>>,
+    text: String,
+    flags: Vec<u16>,
+    to_source: Vec<usize>,
+    links: Vec<Link>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(src: &'a str, selection: Option<Range<usize>>) -> Self {
+        Builder { src, selection, text: String::new(), flags: vec![], to_source: vec![], links: vec![] }
+    }
+
+    fn emit(&mut self, range: Range<usize>, flags: u16) {
+        for (i, c) in self.src[range.clone()].char_indices() {
+            let i = range.start + i;
+            if c == '\t' {
+                self.insert("    ", i, flags);
+            } else {
+                self.text.push(c);
+                for n in 0..c.len_utf8() {
+                    self.flags.push(flags);
+                    self.to_source.push(if n == 0 { i } else { i + c.len_utf8() });
+                }
+            }
+        }
+    }
+
+    /// Displayed text that is not in the source; clicks on it land at `at`.
+    fn insert(&mut self, text: &str, at: usize, flags: u16) {
+        self.text.push_str(text);
+        self.flags.extend(text.bytes().map(|_| flags));
+        self.to_source.extend(text.bytes().map(|_| at));
+    }
+
+    fn touched(&self, token: &Range<usize>) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.start <= token.end && s.end >= token.start)
+    }
+
+    /// `open` + `inner` + `close`, with the delimiters hidden unless touched.
+    fn wrapped(&mut self, inner: Range<usize>, width: usize, flags: u16, add: u16, exists: &dyn Fn(&str) -> bool) {
+        let token = inner.start - width..inner.end + width;
+        let shown = self.touched(&token);
+        if shown {
+            self.emit(token.start..inner.start, flags | SYNTAX);
+        }
+        if add == CODE {
+            self.emit(inner.clone(), flags | CODE);
+        } else {
+            self.inline(inner.clone(), flags | add, exists);
+        }
+        if shown {
+            self.emit(inner.end..token.end, flags | SYNTAX);
+        }
+    }
+
+    fn link(&mut self, token: Range<usize>, label: Range<usize>, flags: u16, target: Target) {
+        let revealed = self.touched(&token);
+        if revealed {
+            self.emit(token.start..label.start, flags | SYNTAX);
+        }
+        let start = self.text.len();
+        self.emit(label.clone(), flags);
+        let shown = start..self.text.len();
+        if revealed {
+            self.emit(label.end..token.end, flags | SYNTAX);
+        }
+        self.links.push(Link { shown, target, revealed });
+    }
+
+    fn inline(&mut self, range: Range<usize>, flags: u16, exists: &dyn Fn(&str) -> bool) {
+        let src = self.src;
+        let end = range.end;
+        let mut at = range.start;
+        let mut plain = at;
+        while at < end {
+            let rest = &src[at..end];
+            let previous = src[..at].chars().next_back();
+            let c = rest.chars().next().unwrap();
+            // Each arm yields the end of the token it consumed.
+            let token: Option<usize> = match c {
+                '\\' if rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) => {
+                    self.emit(plain..at, flags);
+                    if self.touched(&(at..at + 2)) {
+                        self.emit(at..at + 1, flags | SYNTAX);
+                    }
+                    self.emit(at + 1..at + 2, flags);
+                    Some(at + 2)
+                }
+                '`' => {
+                    let n = rest.bytes().take_while(|b| *b == b'`').count();
+                    rest[n..].find(&rest[..n]).filter(|len| *len > 0).map(|len| {
+                        self.emit(plain..at, flags);
+                        self.wrapped(at + n..at + n + len, n, flags, CODE, exists);
+                        at + n + len + n
+                    })
+                }
+                '!' | '[' if rest.trim_start_matches('!').starts_with("[[") && !rest.starts_with("!!") => {
+                    let open = at + rest.find("[[").unwrap() + 2;
+                    src[open..end].find("]]").filter(|len| *len > 0).map(|len| {
+                        self.emit(plain..at, flags);
+                        let inner = &src[open..open + len];
+                        let (name, label) = match inner.split_once('|') {
+                            Some((name, label)) if !label.is_empty() => {
+                                (name, open + len - label.len()..open + len)
+                            }
+                            _ => (inner, open..open + len),
+                        };
+                        let found = name.starts_with('#') || exists(name);
+                        let look = LINK | if found { 0 } else { MISSING };
+                        let done = open + len + 2;
+                        self.link(at..done, label, flags | look, Target::Note(name.to_string()));
+                        done
+                    })
+                }
+                '[' => rest.find("](").and_then(|mid| {
+                    let url = at + mid + 2;
+                    let len = src[url..end].find(')').filter(|_| mid > 1 && !rest[1..mid].contains('['))?;
+                    self.emit(plain..at, flags);
+                    let address = &src[url..url + len];
+                    let target = if address.contains("://") || address.starts_with("mailto:") {
+                        Target::Url(address.to_string())
+                    } else {
+                        Target::Note(address.replace("%20", " "))
+                    };
+                    self.link(at..url + len + 1, at + 1..at + mid, flags | LINK, target);
+                    Some(url + len + 1)
+                }),
+                '*' | '_' | '~' | '=' => {
+                    let double = rest[1..].starts_with(c);
+                    let width = 1 + double as usize;
+                    let add = match (c, double) {
+                        ('*' | '_', true) => BOLD,
+                        ('*' | '_', false) => ITALIC,
+                        ('~', true) => STRIKE,
+                        ('=', true) => MARK,
+                        _ => 0,
+                    };
+                    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+                    let opens = add != 0
+                        && !(c == '_' && word(previous))
+                        && rest[width..].starts_with(|c: char| !c.is_whitespace());
+                    let close = opens.then(|| closing(&rest[width..], c, width)).flatten();
+                    close.filter(|len| !(c == '_' && word(rest[width + len + width..].chars().next()))).map(|len| {
+                        self.emit(plain..at, flags);
+                        self.wrapped(at + width..at + width + len, width, flags, add, exists);
+                        at + width + len + width
+                    })
+                }
+                '#' if previous.is_none_or(char::is_whitespace) => {
+                    let ok = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/');
+                    let len = rest[1..].find(|c| !ok(c)).unwrap_or(rest.len() - 1);
+                    let name = &rest[1..1 + len];
+                    name.contains(|c: char| !c.is_ascii_digit()).then(|| {
+                        self.emit(plain..at, flags);
+                        let shown = self.text.len();
+                        self.emit(at..at + 1 + len, flags | TAG);
+                        let revealed = self.touched(&(at..at + 1 + len));
+                        let shown = shown..self.text.len();
+                        self.links.push(Link { shown, target: Target::Tag(format!("#{name}")), revealed });
+                        at + 1 + len
+                    })
+                }
+                'h' if (rest.starts_with("https://") || rest.starts_with("http://"))
+                    && !previous.is_some_and(char::is_alphanumeric) =>
+                {
+                    let len = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ')' | '"'));
+                    let url = rest[..len.unwrap_or(rest.len())].trim_end_matches(['.', ',', ';', ':']);
+                    self.emit(plain..at, flags);
+                    let token = at..at + url.len();
+                    self.link(token.clone(), token.clone(), flags | LINK, Target::Url(url.to_string()));
+                    Some(token.end)
+                }
+                _ => None,
+            };
+            match token {
+                Some(next) => {
+                    at = next;
+                    plain = next;
+                }
+                None => at += c.len_utf8(),
+            }
+        }
+        self.emit(plain.min(end)..end, flags);
+    }
+
+    /// A deliberately small highlighter: comments, strings, numbers, common keywords.
+    fn code(&mut self, lang: &str) {
+        const KEYWORDS: &[&str] = &[
+            "as", "async", "await", "break", "case", "class", "const", "continue", "def", "do", "elif", "else",
+            "enum", "export", "extends", "false", "False", "fn", "for", "from", "func", "function", "if", "impl",
+            "import", "in", "interface", "let", "loop", "match", "mod", "mut", "new", "nil", "None", "not", "null",
+            "package", "pub", "return", "self", "static", "struct", "super", "switch", "this", "throw", "trait",
+            "true", "True", "try", "type", "use", "var", "where", "while", "with", "yield",
+        ];
+        let src = self.src;
+        let plain = matches!(lang, "" | "text" | "txt" | "md" | "markdown");
+        let comment = match lang {
+            "py" | "python" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" | "rb" | "ruby" => "#",
+            "sql" | "lua" | "hs" | "haskell" => "--",
+            _ => "//",
+        };
+        let mut at = 0;
+        while at < src.len() {
+            let rest = &src[at..];
+            let c = rest.chars().next().unwrap();
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let (len, look) = if plain {
+                (rest.len(), 0)
+            } else if rest.starts_with(comment) {
+                (rest.len(), COMMENT)
+            } else if matches!(c, '"' | '`') {
+                let close = rest[1..].match_indices(c).find(|(i, _)| !rest[1..1 + i].ends_with('\\'));
+                (close.map_or(rest.len(), |(i, _)| i + 2), STRING)
+            } else if word(c) {
+                let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
+                let look = if c.is_ascii_digit() {
+                    NUMBER
+                } else if KEYWORDS.contains(&&rest[..len]) {
+                    KEYWORD
+                } else {
+                    0
+                };
+                (len, look)
+            } else {
+                (c.len_utf8(), 0)
+            };
+            self.emit(at..at + len, MONO | look);
+            at += len;
+        }
+    }
+
+    fn finish(mut self, kind: Kind, quote: usize, level: usize, marker: Option<Marker>) -> Line {
+        self.to_source.push(self.src.len());
+        // Hidden source offsets map to the next visible position.
+        let mut to_shown = vec![usize::MAX; self.src.len() + 1];
+        for (shown, source) in self.to_source.iter().enumerate().rev() {
+            if self.text.is_char_boundary(shown) {
+                to_shown[*source] = shown;
+            }
+        }
+        for i in (0..self.src.len()).rev() {
+            if to_shown[i] == usize::MAX {
+                to_shown[i] = to_shown[i + 1];
+            }
+        }
+        let mut runs: Vec<(usize, u16)> = Vec::new();
+        for flags in &self.flags {
+            match runs.last_mut() {
+                Some((len, f)) if f == flags => *len += 1,
+                _ => runs.push((1, *flags)),
+            }
+        }
+        Line { kind, quote, level, marker, text: self.text, runs, links: self.links, to_source: self.to_source, to_shown }
+    }
+}
+
+/// Offset in `s` of the delimiter that closes an emphasis run.
+fn closing(s: &str, c: char, width: usize) -> Option<usize> {
+    let mut at = 0;
+    while let Some(i) = s[at..].find(c) {
+        let i = at + i;
+        let run = s[i..].chars().take_while(|x| *x == c).count();
+        let spaced = i == 0 || s[..i].ends_with(char::is_whitespace);
+        if !spaced && !s[..i].ends_with('\\') {
+            if run == width {
+                return Some(i);
+            }
+            if run > width {
+                return Some(i + run - width);
+            }
+        }
+        at = i + run;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(src: &str, selection: Option<Range<usize>>) -> Line {
+        let ctx = contexts(src).remove(0);
+        parse(src, 0, &ctx, selection, false, &|name| name != "Nope")
+    }
+
+    #[test]
+    fn hides_syntax_until_touched() {
+        let line = show("a **b** [[Note|label]] `x`", None);
+        assert_eq!(line.text, "a b label x");
+        assert_eq!(line.links[0].target, Target::Note("Note".into()));
+        assert_eq!(show("a **b** c", Some(3..3)).text, "a **b** c");
+        assert_eq!(show("a **b** c", Some(9..9)).text, "a b c");
+        assert_eq!(show("## Hi", None).text, "Hi");
+        assert_eq!(show("## Hi", Some(5..5)).text, "## Hi");
+        assert_eq!(show("snake_case_name 2 * 3 * 4", None).text, "snake_case_name 2 * 3 * 4");
+        assert_eq!(show("***both***", None).text, "both");
+    }
+
+    #[test]
+    fn offsets_round_trip() {
+        for src in ["é **ünï** ==x== [l](http://a.b)", "- [x] done *it*", "\ta\tb", "> [!note] Hey", "# "] {
+            for selection in [None, Some(0..0), Some(src.len()..src.len())] {
+                let line = show(src, selection);
+                assert_eq!(line.runs.iter().map(|r| r.0).sum::<usize>(), line.text.len());
+                for (i, _) in src.char_indices() {
+                    let shown = line.to_shown(i);
+                    assert!(line.text.is_char_boundary(shown), "{src} {i}");
+                    assert!(src.is_char_boundary(line.to_source(shown)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_and_lists() {
+        let text = "---\na: b\n---\n```rs\nlet x\n```\n| a | b |\n|---|---|\n| **cc** | d |\n> [!tip] T\n> x";
+        let ctx = contexts(text);
+        assert_eq!(ctx[1].group, 0..3);
+        assert_eq!(ctx[4].block, Block::Code { lang: "rs".into() });
+        assert_eq!(ctx[8].block, Block::Table { widths: Rc::new(vec![2, 1]) });
+        assert_eq!(ctx[10].block, Block::Quote { callout: Some("tip".into()) });
+        assert_eq!(continuation("  3. x"), Some(("  4. ".into(), false)));
+        assert_eq!(continuation("- [x] a"), Some(("- [ ] ".into(), false)));
+        assert_eq!(continuation("- "), Some(("- ".into(), true)));
+        assert_eq!(continuation("plain"), None);
+        assert_eq!(headings("# A *b*\n```\n# no\n```\n## C").len(), 2);
+    }
+}
