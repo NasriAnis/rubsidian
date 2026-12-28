@@ -16,15 +16,21 @@ icons!(
     "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "clipboard",
     "code", "copy",
     "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
-    "folder-open", "folder-plus", "info", "lightbulb", "link", "list", "logo", "minus", "moon",
+    "folder-open", "folder-plus", "info", "lightbulb", "link", "list", "minus", "moon",
     "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "scissors", "search", "settings", "square",
     "square-pen", "sun", "table", "terminal", "trash", "triangle-alert", "x",
 );
+
+/// The app's icon, 512 pixels wide.
+pub const LOGO: &[u8] = include_bytes!("../assets/logo/rubsidian.png");
 
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "logo.png" {
+            return Ok(Some(Cow::Borrowed(LOGO)));
+        }
         Ok(ICONS.iter().find(|(p, _)| *p == path).map(|(_, data)| Cow::Borrowed(*data)))
     }
 

@@ -54,7 +54,18 @@ jobs:
             cp target/release/rubsidian.exe "$dir/"
             7z a "$dir.zip" "$dir"
           else
-            cp target/release/rubsidian "$dir/"
+            if [ "$RUNNER_OS" = macOS ]; then
+              app="$dir/Rubsidian.app/Contents"
+              mkdir -p "$app/MacOS" "$app/Resources"
+              cp target/release/rubsidian "$app/MacOS/"
+              cp assets/logo/rubsidian.icns "$app/Resources/"
+              version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+              sed "s/VERSION/$version/" assets/logo/Info.plist > "$app/Info.plist"
+              plutil -lint "$app/Info.plist"
+              codesign --force --sign - "$dir/Rubsidian.app"
+            else
+              cp target/release/rubsidian rubsidian.desktop install-linux.sh assets/logo/rubsidian.png "$dir/"
+            fi
             tar czf "$dir.tar.gz" "$dir"
           fi
       - uses: actions/upload-artifact@v4

@@ -2053,7 +2053,7 @@ impl Workspace {
             .justify_center()
             .gap_1()
             .text_size(px(14.))
-            .child(icon("logo", 56., theme.accent))
+            .child(img("logo.png").size(px(88.)))
             .child(
                 div().mt_3().mb_4().text_color(theme.muted).child(if known {
                     "Pick a note on the left, or start one"

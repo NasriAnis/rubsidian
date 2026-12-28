@@ -1,3 +1,5 @@
+<img src="assets/logo/rubsidian.png" width="96" alt="">
+
 # Rubsidian
 
 A small, native Markdown vault editor written in Rust on [gpui](https://crates.io/crates/gpui).
@@ -6,6 +8,8 @@ the look, icon and name are its own.
 
     cargo run --release                 # reopens the last vault
     cargo run --release -- ~/my-vault   # opens a folder
+
+On Linux, `./install-linux.sh` adds the program, its icon and a menu entry for your user.
 
 ## What it does
 
@@ -38,6 +42,6 @@ If a note changes on disk while you edit it, the other version is kept as `<name
 `workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots.
 
-Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
+The logo is drawn for Rubsidian. Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
 Math is laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) with the KaTeX fonts (OFL).
 Licenses sit next to the files in `assets/`.

@@ -2,7 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use gpui::{prelude::*, *};
-use rubsidian::{assets::Assets, workspace};
+use rubsidian::{assets::{Assets, LOGO}, workspace};
 use std::path::PathBuf;
 
 fn settings_file() -> PathBuf {
@@ -36,6 +36,7 @@ fn main() {
             window_min_size: Some(size(px(640.), px(400.))),
             window_decorations: Some(WindowDecorations::Client),
             window_background: WindowBackgroundAppearance::Transparent,
+            icon: image::load_from_memory(LOGO).ok().map(|logo| std::sync::Arc::new(logo.thumbnail(128, 128).to_rgba8())),
             app_id: Some("rubsidian".into()),
             titlebar: Some(TitlebarOptions { title: Some("Rubsidian".into()), ..Default::default() }),
             ..Default::default()
