@@ -1,6 +1,7 @@
 //! A text editor entity. `Mode::Document` is the live-preview Markdown editor,
 //! `Mode::Field` a single-line input used for titles, search and pickers.
 use crate::markdown::{self, Block, Context as LineContext, Kind, Marker, Target, flag};
+use crate::settings::TextPlace;
 use crate::theme::{Theme, UI_FONT};
 use gpui::{prelude::*, *};
 use crate::ui::{Grab, bind};
@@ -465,6 +466,22 @@ impl Editor {
         let keep = self.boundary(self.selected.end);
         self.selected = keep..keep;
         self.reparse();
+        cx.notify();
+    }
+
+    /// Where the reader is, for `go_back_to`.
+    pub fn place(&self) -> TextPlace {
+        let top = self.anchor.or_else(|| self.top_of_view()).map(|(at, below)| (at, f32::from(below)));
+        TextPlace { reading: self.reading, selected: (self.selected.start, self.selected.end), top }
+    }
+
+    /// Returns to a place from before. The text may have changed since.
+    pub fn go_back_to(&mut self, place: &TextPlace, cx: &mut Context<Self>) {
+        self.reading = place.reading;
+        let (from, to) = (self.snap(self.boundary(place.selected.0)), self.snap(self.boundary(place.selected.1)));
+        self.selected = from.min(to)..to.max(from);
+        self.reversed = false;
+        self.anchor = place.top.map(|(at, below)| (self.boundary(at), px(below)));
         cx.notify();
     }
 

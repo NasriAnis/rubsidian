@@ -5,7 +5,7 @@
 use crate::vault;
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The view a note opens in.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -42,21 +42,108 @@ pub enum ImageFormat {
     Jpeg,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+/// Where someone was in a text.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
-pub struct Settings {
-    // What was open.
-    pub vault: Option<PathBuf>,
-    pub tabs: Vec<PathBuf>,
-    /// Tabs on the right side of a split.
-    pub right_tabs: Vec<PathBuf>,
-    /// The tab in use and the one in front on the other side, counting `tabs` and then `right_tabs`.
+pub struct TextPlace {
+    pub reading: bool,
+    pub selected: (usize, usize),
+    /// A place in the text, and how far it is below the top of the page. Unset at the very top.
+    pub top: Option<(usize, f32)>,
+}
+
+/// Where someone was in a PDF.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct PdfPlace {
+    pub page: usize,
+    /// How far into the page the view starts, and how far to the right, as fractions.
+    pub down: f32,
+    pub across: f32,
+    pub zoom: f32,
+}
+
+impl Default for PdfPlace {
+    fn default() -> Self {
+        PdfPlace { page: 0, down: 0., across: 0., zoom: 1. }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct OpenTab {
+    pub path: PathBuf,
+    pub right: bool,
+    pub text: TextPlace,
+    pub pdf: Option<PdfPlace>,
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+}
+
+/// What was open in a vault, to go on from there. Each vault has a file of its own, so that
+/// windows with different vaults do not overwrite each other's.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Session {
+    pub vault: PathBuf,
+    /// When it was last used, in milliseconds since 1970.
+    pub used: u64,
+    pub tabs: Vec<OpenTab>,
+    /// Indices in `tabs` of the tab in use and of the one in front on the other side.
     pub active: usize,
     pub beside: usize,
     /// How much of the width the left side of a split takes.
     pub split: f32,
+    /// The open sidebars.
+    pub left: Option<LeftPane>,
+    pub right: Option<RightPane>,
+    pub expanded: Vec<PathBuf>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session {
+            vault: PathBuf::new(),
+            used: 0,
+            tabs: vec![],
+            active: 0,
+            beside: 0,
+            split: 0.5,
+            left: Some(LeftPane::Files),
+            right: Some(RightPane::Backlinks),
+            expanded: vec![],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum LeftPane {
+    Files,
+    Search,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum RightPane {
+    Backlinks,
+    Outline,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// The vault that was open last.
+    pub vault: Option<PathBuf>,
+    /// Widths of the sidebars.
     pub left: f32,
     pub right: f32,
+    /// Width and height of the window, and whether it filled the screen.
+    pub window: Option<(f32, f32, bool)>,
+
+    // The open tabs were here up to version 0.1.1.
+    #[serde(skip_serializing)]
+    pub tabs: Vec<PathBuf>,
+    #[serde(skip_serializing)]
+    pub active: usize,
 
     // What the settings window offers.
     pub light: bool,
@@ -80,13 +167,11 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             vault: None,
-            tabs: vec![],
-            right_tabs: vec![],
-            active: 0,
-            beside: 0,
-            split: 0.5,
             left: 270.,
             right: 270.,
+            window: None,
+            tabs: vec![],
+            active: 0,
             light: false,
             reopen: true,
             open_in: OpenIn::Same,
@@ -116,6 +201,47 @@ impl Settings {
             vault::write_atomic(file, &text).ok();
         }
     }
+
+    fn session_file(&self, vault: &Path) -> Option<PathBuf> {
+        // FNV-1a: has to stay the same from version to version.
+        let hash = vault.as_os_str().as_encoded_bytes().iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ *byte as u64).wrapping_mul(0x100000001b3)
+        });
+        Some(self.file.as_ref()?.parent()?.join("vaults").join(format!("{hash:016x}.json")))
+    }
+
+    /// What was open in `vault`, if it was open before.
+    pub fn session(&self, vault: &Path) -> Option<Session> {
+        let read = self.session_file(vault).and_then(|file| read_session(&file)).filter(|s| s.vault == vault);
+        read.or_else(|| {
+            let old = self.vault.as_deref() == Some(vault) && !self.tabs.is_empty();
+            let tabs = self.tabs.iter().map(|path| OpenTab { path: path.clone(), ..Default::default() });
+            old.then(|| Session { vault: vault.into(), tabs: tabs.collect(), active: self.active, ..Default::default() })
+        })
+    }
+
+    pub fn save_session(&self, session: &Session) {
+        let Some(file) = self.session_file(&session.vault) else { return };
+        if let (Some(dir), Ok(text)) = (file.parent(), serde_json::to_string_pretty(session)) {
+            std::fs::create_dir_all(dir).ok();
+            vault::write_atomic(&file, &text).ok();
+        }
+    }
+
+    /// The vaults that were open before and are still there, the last one first.
+    pub fn recent_vaults(&self) -> Vec<PathBuf> {
+        let Some(dir) = self.session_file(Path::new("")).and_then(|file| Some(file.parent()?.to_path_buf())) else {
+            return vec![];
+        };
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut sessions: Vec<_> = files.filter_map(|file| read_session(&file.path())).collect();
+        sessions.sort_by(|a, b| b.used.cmp(&a.used).then_with(|| a.vault.cmp(&b.vault)));
+        sessions.into_iter().map(|session| session.vault).filter(|vault| vault.is_dir()).collect()
+    }
+}
+
+fn read_session(file: &Path) -> Option<Session> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
 type Get<T> = fn(&Settings) -> T;
@@ -175,8 +301,8 @@ pub const OPTIONS: &[Setting] = &[
     },
     Setting {
         section: "General",
-        title: "Reopen tabs on start",
-        help: "Continue with the notes that were open last time.",
+        title: "Go on where you left off",
+        help: "Opens a vault with the tabs and places from last time.",
         control: Control::Switch(|s| s.reopen, |s, v| s.reopen = v),
         shown: ALWAYS,
     },
@@ -271,6 +397,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sessions_are_kept_for_each_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { file: Some(dir.path().join("state.json")), ..Default::default() };
+        let vaults = ["a", "b", "gone"].map(|name| dir.path().join(name));
+        vaults[..2].iter().for_each(|vault| std::fs::create_dir(vault).unwrap());
+        for (i, vault) in vaults.iter().enumerate() {
+            let pdf = Some(PdfPlace { page: i, down: 0.3, across: 0.1, zoom: 1.7 });
+            let tabs = vec![OpenTab { path: "x.pdf".into(), pdf, ..Default::default() }];
+            let session = Session { vault: vault.clone(), used: i as u64, tabs, ..Default::default() };
+            settings.save_session(&session);
+            assert_eq!(settings.session(vault), Some(session));
+        }
+        assert_eq!(settings.recent_vaults(), [vaults[1].clone(), vaults[0].clone()]);
+        // A damaged file is as good as none.
+        std::fs::write(settings.session_file(&vaults[1]).unwrap(), "{").unwrap();
+        assert_eq!(settings.session(&vaults[1]), None);
+        assert_eq!(settings.recent_vaults(), [vaults[0].clone()]);
+    }
+
+    #[test]
     fn every_option_stores_what_it_shows() {
         let mut s = Settings::default();
         for option in OPTIONS {
@@ -302,6 +448,12 @@ mod tests {
         assert_eq!((read.text_size, read.image_place, read.image_wikilinks), (24, ImagePlace::UnderNote, Some(true)));
         let old: Settings = serde_json::from_str(r#"{"vault":"/x","light":true,"image_wikilinks":null}"#).unwrap();
         assert!(old.light && old.reopen && old.text_size == 16);
+        assert!(old.session(Path::new("/x")).is_none());
+        // Tabs stored by version 0.1.1.
+        let old: Settings = serde_json::from_str(r#"{"vault":"/x","tabs":["a.md","b.md"],"active":1}"#).unwrap();
+        let session = old.session(Path::new("/x")).unwrap();
+        assert_eq!((session.tabs[1].path.as_path(), session.active), (Path::new("b.md"), 1));
+        assert!(old.session(Path::new("/y")).is_none());
         assert!(valid_folder("") && valid_folder("a/b c") && !valid_folder("../x") && !valid_folder("a/"));
     }
 }

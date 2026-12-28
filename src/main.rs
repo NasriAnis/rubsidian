@@ -17,10 +17,7 @@ fn main() {
             eprintln!("rubsidian: {} is not a folder", folder.display());
             std::process::exit(1);
         };
-        if settings.vault.as_ref() != Some(&folder) {
-            settings.tabs.clear();
-            settings.vault = Some(folder);
-        }
+        settings.vault = Some(folder);
     }
     gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
         workspace::init(cx);
@@ -30,9 +27,10 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let (width, height, full) = settings.window.unwrap_or((1280., 820., false));
+        let bounds = Bounds::centered(None, size(px(width.max(640.)), px(height.max(400.))), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(if full { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
             window_min_size: Some(size(px(640.), px(400.))),
             window_decorations: Some(WindowDecorations::Client),
             window_background: WindowBackgroundAppearance::Transparent,

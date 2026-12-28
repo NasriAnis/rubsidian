@@ -1,8 +1,8 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
 use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, image_size, popup_shadow};
 use crate::markdown::{self, Target};
-pub use crate::settings::Settings;
-use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, OPTIONS, OpenIn, valid_folder};
+pub use crate::settings::{OpenTab, Session, Settings};
+use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, LeftPane, OPTIONS, OpenIn, RightPane, valid_folder};
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
 use crate::pdf::{self, PdfView};
@@ -39,6 +39,9 @@ pub enum Cmd {
     /// Hands a file to the system's own program for it.
     OpenOutside(PathBuf),
     OpenVault,
+    /// Lists the vaults that were open before.
+    SwitchVault,
+    GoToVault(PathBuf),
     StarterVault,
     QuickOpen,
     Palette,
@@ -82,6 +85,7 @@ const KEYS: &[(&str, Cmd)] = &[
     ("secondary-\\", Cmd::Split),
     ("f6", Cmd::OtherSide),
     ("secondary-o", Cmd::QuickOpen),
+    ("secondary-shift-o", Cmd::SwitchVault),
     ("secondary-p", Cmd::Palette),
     ("secondary-shift-f", Cmd::SearchVault),
     ("secondary-e", Cmd::ToggleReading),
@@ -111,7 +115,8 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Rename this note", Cmd::RenameCurrent),
     ("Delete this note", Cmd::DeleteCurrent),
     ("Collapse all folders", Cmd::CollapseAll),
-    ("Open another vault", Cmd::OpenVault),
+    ("Switch to another vault", Cmd::SwitchVault),
+    ("Open a folder as a vault", Cmd::OpenVault),
     ("Open settings", Cmd::Settings),
     ("Insert a table", Cmd::Editor(Op::InsertTable)),
 ];
@@ -156,26 +161,21 @@ struct TreeRow {
     depth: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum LeftPane {
-    Files,
-    Search,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum RightPane {
-    Backlinks,
-    Outline,
-}
-
 struct PickItem {
     label: String,
     detail: String,
     cmd: Cmd,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    File,
+    Command,
+    Vault,
+}
+
 struct Picker {
-    files: bool,
+    kind: Pick,
     query: Entity<Editor>,
     items: Vec<PickItem>,
     selected: usize,
@@ -238,6 +238,8 @@ pub struct Workspace {
     active: usize,
     /// The id of the tab in front on the other side of a split.
     beside: Option<usize>,
+    /// How much of the width the left side of a split takes.
+    split: f32,
     next_id: usize,
     left: Option<LeftPane>,
     right: Option<RightPane>,
@@ -266,6 +268,8 @@ pub struct Workspace {
     toast: Option<SharedString>,
     toast_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
+    /// What `remember` stored last.
+    remembered: Option<(Settings, Option<Session>)>,
     _watch: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -299,14 +303,37 @@ impl Workspace {
             }),
             cx.on_app_quit(|this, cx| {
                 this.save_all(cx);
-                this.remember();
+                this.remember(cx);
                 async {}
             }),
+            cx.observe_window_bounds(window, |this, window, _| {
+                let (bounds, full) = match window.window_bounds() {
+                    WindowBounds::Windowed(bounds) => (bounds, false),
+                    WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+                };
+                this.settings.window = Some((bounds.size.width.into(), bounds.size.height.into(), full));
+            }),
         ];
+        // When the desktop closes the window, this view is gone before the app quits.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let saved = this.update(cx, |this, cx| {
+                this.save_all(cx);
+                this.remember(cx);
+                !this.tabs.iter().any(|t| t.dirty)
+            });
+            saved.unwrap_or(true)
+        });
         let watch = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let Ok((old, generation)) = this.update(cx, |this, _| (this.vault(), this.generation)) else { break };
+                let Ok((old, generation)) = this.update(cx, |this, cx| {
+                    // Now and then, so that a crash does not lose the place either.
+                    this.remember(cx);
+                    (this.vault(), this.generation)
+                }) else {
+                    break;
+                };
                 if old.root.as_os_str().is_empty() {
                     continue;
                 }
@@ -335,6 +362,7 @@ impl Workspace {
             tabs: vec![],
             active: 0,
             beside: None,
+            split: 0.5,
             next_id: 0,
             left: Some(LeftPane::Files),
             right: Some(RightPane::Backlinks),
@@ -360,30 +388,16 @@ impl Workspace {
             toast: None,
             toast_task: None,
             save_task: None,
+            remembered: None,
             _watch: watch,
             _subscriptions: subscriptions,
         };
         if let Some(root) = settings.vault.filter(|root| root.is_dir()) {
             this.open_vault(root, window, cx);
-            let left = settings.tabs.iter().map(|path| (path, false));
-            let tabs = left.chain(settings.right_tabs.iter().map(|path| (path, true)));
-            for (i, (path, right)) in tabs.enumerate().filter(|_| settings.reopen) {
-                if !this.vault().can_open(path) {
-                    continue;
-                }
-                let Some(mut tab) = this.make_tab(Some(path.clone()), window, cx) else { continue };
-                tab.right = right;
-                tab.body.update(cx, |body, _| body.reading = this.settings.open_in == OpenIn::Reading);
-                if i == settings.active {
-                    this.active = this.tabs.len();
-                } else if i == settings.beside {
-                    this.beside = Some(tab.id);
-                }
-                this.tabs.push(tab);
-            }
-            this.active_changed(window, cx);
         }
-        window.focus(&this.focus, cx);
+        if this.tabs.is_empty() {
+            window.focus(&this.focus, cx);
+        }
         this
     }
 
@@ -395,18 +409,80 @@ impl Workspace {
         !self.vault.borrow().root.as_os_str().is_empty()
     }
 
-    fn remember(&mut self) {
+    /// Stores the settings and what is open, if anything changed.
+    fn remember(&mut self, cx: &App) {
         self.settings.vault = self.has_vault().then(|| self.vault().root.clone());
-        let on = |right| self.tabs.iter().filter(move |t| t.right == right && t.path.is_some());
-        let paths = |right| on(right).filter_map(|t| t.path.clone()).collect();
+        let session = self.has_vault().then(|| self.session(cx));
+        let now = (self.settings.clone(), session);
+        if self.remembered.as_ref() == Some(&now) {
+            return;
+        }
+        if let Some(session) = &now.1 {
+            let used = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_millis() as u64);
+            self.settings.save_session(&Session { used, ..session.clone() });
+        }
+        self.settings.save();
+        self.remembered = Some(now);
+    }
+
+    /// What is open and where the reader is.
+    pub fn session(&self, cx: &App) -> Session {
+        let tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.path.is_some()).collect();
         let place = |index: Option<usize>| {
             let id = self.tabs.get(index?)?.id;
-            on(false).chain(on(true)).position(|t| t.id == id)
+            tabs.iter().position(|t| t.id == id)
         };
-        let (active, beside) = (place(Some(self.active)), place(self.front(!self.side())));
-        (self.settings.tabs, self.settings.right_tabs) = (paths(false), paths(true));
-        (self.settings.active, self.settings.beside) = (active.unwrap_or(0), beside.unwrap_or(0));
-        self.settings.save();
+        let mut expanded: Vec<_> = self.expanded.iter().cloned().collect();
+        expanded.sort();
+        Session {
+            vault: self.vault().root.clone(),
+            used: 0,
+            active: place(Some(self.active)).unwrap_or(0),
+            beside: place(self.front(!self.side())).unwrap_or(0),
+            tabs: tabs
+                .iter()
+                .map(|tab| OpenTab {
+                    path: tab.path.clone().unwrap(),
+                    right: tab.right,
+                    text: tab.body.read(cx).place(),
+                    pdf: tab.pdf.as_ref().and_then(|pdf| pdf.read(cx).place()),
+                    back: tab.back.clone(),
+                    forward: tab.forward.clone(),
+                })
+                .collect(),
+            split: self.split,
+            left: self.left,
+            right: self.right,
+            expanded,
+        }
+    }
+
+    /// Brings back what was open. Files that are gone are left out.
+    fn restore(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.split = session.split;
+        (self.left, self.right) = (session.left, session.right);
+        self.last_left = session.left.unwrap_or(self.last_left);
+        self.last_right = session.right.unwrap_or(self.last_right);
+        self.expanded = session.expanded.into_iter().collect();
+        self.rebuild_tree();
+        for (i, open) in session.tabs.into_iter().enumerate() {
+            if !self.vault().can_open(&open.path) {
+                continue;
+            }
+            let Some(mut tab) = self.make_tab(Some(open.path), window, cx) else { continue };
+            tab.right = open.right;
+            (tab.back, tab.forward) = (open.back, open.forward);
+            tab.body.update(cx, |body, cx| body.go_back_to(&open.text, cx));
+            if let (Some(pdf), Some(place)) = (&tab.pdf, open.pdf) {
+                pdf.update(cx, |pdf, cx| pdf.go_back_to(place, cx));
+            }
+            if i == session.active {
+                self.active = self.tabs.len();
+            } else if i == session.beside {
+                self.beside = Some(tab.id);
+            }
+            self.tabs.push(tab);
+        }
     }
 
     pub fn open_vault(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -415,15 +491,31 @@ impl Workspace {
             return; // Saving failed and said so; do not drop the text.
         }
         let root = std::fs::canonicalize(&root).unwrap_or(root);
+        if self.has_vault() && self.vault().root == root {
+            return;
+        }
+        if !root.is_dir() {
+            return self.say(format!("“{}” is not there any more", root.display()), cx);
+        }
+        // Before the current vault changes, as that is what it is stored for.
+        let session = self.settings.session(&root);
+        if self.has_vault() {
+            self.remember(cx);
+        }
         self.tabs.clear();
         self.active = 0;
+        self.beside = None;
+        self.renaming = None;
         self.expanded.clear();
         self.generation += 1;
         self.vault.replace(Arc::new(Vault::scan(&root, None)));
         self.image_wikilinks = self.settings.image_wikilinks.unwrap_or_else(|| self.vault().prefers_wikilinks());
         self.vault_changed(cx);
+        if let Some(session) = session.filter(|_| self.settings.reopen) {
+            self.restore(session, window, cx);
+        }
         self.active_changed(window, cx);
-        self.remember();
+        self.remember(cx);
     }
 
     /// Rereads the folder now, after we changed files ourselves.
@@ -587,9 +679,9 @@ impl Workspace {
             // Go on from the same place.
             let source = from.body.clone();
             tab.body.update(cx, |body, cx| body.join(source.read(cx)));
-            if let (Some(from), Some(to)) = (&from.pdf, &tab.pdf) {
-                let page = from.read(cx).current_page();
-                to.update(cx, |pdf, cx| pdf.go_to(page, cx));
+            let place = from.pdf.as_ref().and_then(|pdf| pdf.read(cx).place());
+            if let (Some(place), Some(pdf)) = (place, &tab.pdf) {
+                pdf.update(cx, |pdf, cx| pdf.go_back_to(place, cx));
             }
         } else {
             let reading = self.opens_reading(cx);
@@ -1373,8 +1465,10 @@ impl Workspace {
                     Err(error) => self.say(format!("Could not create the vault: {error}"), cx),
                 }
             }
-            Cmd::QuickOpen if self.has_vault() => self.open_picker(true, window, cx),
-            Cmd::Palette => self.open_picker(false, window, cx),
+            Cmd::QuickOpen if self.has_vault() => self.open_picker(Pick::File, window, cx),
+            Cmd::Palette => self.open_picker(Pick::Command, window, cx),
+            Cmd::SwitchVault => self.open_picker(Pick::Vault, window, cx),
+            Cmd::GoToVault(root) => self.open_vault(root, window, cx),
             Cmd::SearchVault => {
                 self.show_left(LeftPane::Search, cx);
                 self.search.update(cx, |search, cx| search.select_all(cx));
@@ -1508,10 +1602,15 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_picker(&mut self, files: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_picker(&mut self, kind: Pick, window: &mut Window, cx: &mut Context<Self>) {
         let query = cx.new(|cx| {
             let mut query = Editor::new(Mode::Field, "", window, cx);
-            query.placeholder = if files { "Find or create a note" } else { "Run a command" }.into();
+            let hint = match kind {
+                Pick::File => "Find or create a note",
+                Pick::Command => "Run a command",
+                Pick::Vault => "Switch to a vault",
+            };
+            query.placeholder = hint.into();
             query
         });
         let subscription = cx.subscribe_in(&query, window, |this, _, event, window, cx| {
@@ -1543,16 +1642,35 @@ impl Workspace {
         });
         window.focus(&query.read(cx).focus.clone(), cx);
         self.picker =
-            Some(Picker { files, query, items: vec![], selected: 0, scroll: ScrollHandle::new(), _subscription: subscription });
+            Some(Picker { kind, query, items: vec![], selected: 0, scroll: ScrollHandle::new(), _subscription: subscription });
         self.filter_picker(cx);
     }
 
     fn filter_picker(&mut self, cx: &mut Context<Self>) {
         let vault = self.vault();
+        let recent = match &self.picker {
+            Some(picker) if picker.kind == Pick::Vault => self.settings.recent_vaults(),
+            _ => vec![],
+        };
         let Some(picker) = &mut self.picker else { return };
         let query = picker.query.read(cx).text().trim().to_string();
         let mut found: Vec<(i32, PickItem)> = Vec::new();
-        if picker.files {
+        if picker.kind == Pick::Vault {
+            let home = std::env::home_dir().unwrap_or_default();
+            // The last one first, so that Enter goes back and forth between two.
+            for (i, root) in recent.into_iter().filter(|root| *root != vault.root).enumerate() {
+                let label = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned();
+                let detail = match root.strip_prefix(&home) {
+                    Ok(rest) if !home.as_os_str().is_empty() => Path::new("~").join(rest).display().to_string(),
+                    _ => root.display().to_string(),
+                };
+                let score = vault::fuzzy(&query, &label).or_else(|| Some(vault::fuzzy(&query, &detail)? - 500));
+                if let Some(score) = score {
+                    let score = if query.is_empty() { -(i as i32) } else { score };
+                    found.push((score, PickItem { label, detail, cmd: Cmd::GoToVault(root) }));
+                }
+            }
+        } else if picker.kind == Pick::File {
             for path in vault.notes.keys().chain(vault.shown_files()) {
                 let label = label(path);
                 let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1577,7 +1695,10 @@ impl Workspace {
         found.truncate(60);
         picker.items = found.into_iter().map(|(_, item)| item).collect();
         let exact = picker.items.iter().any(|item| item.label.eq_ignore_ascii_case(&query));
-        if picker.files && !query.is_empty() && !exact {
+        if picker.kind == Pick::Vault {
+            picker.items.push(PickItem { label: "Open another folder…".into(), detail: String::new(), cmd: Cmd::OpenVault });
+        }
+        if picker.kind == Pick::File && !query.is_empty() && !exact {
             let label = format!("Create “{query}”");
             picker.items.push(PickItem { label, detail: "New note".into(), cmd: Cmd::CreateNamed(query) });
         }
@@ -1714,7 +1835,7 @@ impl Workspace {
             .child(self.button("calendar-days", "Today's daily note", false, Cmd::DailyNote, cx))
             .child(self.button("terminal", "Commands", false, Cmd::Palette, cx))
             .child(div().flex_1())
-            .child(self.button("folder-input", "Open another vault", false, Cmd::OpenVault, cx))
+            .child(self.button("folder-input", "Switch vault", false, Cmd::SwitchVault, cx))
             .child(self.button("settings", "Settings", self.panel.is_some(), Cmd::Settings, cx))
             .child(self.button(if theme.dark { "sun" } else { "moon" }, "Light or dark", false, Cmd::ToggleTheme, cx))
     }
@@ -1788,11 +1909,14 @@ impl Workspace {
                             .pr_2()
                             .child(
                                 div()
+                                    .id("vault-name")
                                     .flex_1()
                                     .truncate()
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted)
+                                    .hover(|d| d.text_color(theme.text))
+                                    .on_click(cx.listener(|this, _, window, cx| this.run(Cmd::SwitchVault, window, cx)))
                                     .child(self.vault().name()),
                             )
                             .child(self.button("square-pen", "New note", false, Cmd::NewNote, cx))
@@ -2534,6 +2658,7 @@ impl Workspace {
                     .child(row("calendar-days", "Today's note", Cmd::DailyNote)),
                 false => d
                     .child(row("folder-open", "Open a folder", Cmd::OpenVault))
+                    .child(row("folder-input", "Open a recent vault", Cmd::SwitchVault))
                     .child(row("lightbulb", "Create a starter vault", Cmd::StarterVault)),
             })
     }
@@ -2603,7 +2728,12 @@ impl Workspace {
                                     .hover(|d| d.bg(theme.hover))
                                     .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
                                     .child(
-                                        div().text_size(px(12.)).text_color(theme.faint).child(item.detail.clone()),
+                                        div()
+                                            .max_w(relative(0.6))
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(theme.faint)
+                                            .child(item.detail.clone()),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
                             })),
@@ -2956,7 +3086,7 @@ impl Render for Workspace {
         self.middle = (44. + left, width);
         // Neither side gets too narrow to read.
         let least = (NARROWEST / width).min(0.5);
-        let share = self.settings.split.clamp(least, 1. - least);
+        let share = self.split.clamp(least, 1. - least);
         let share = (width * share).round();
         let main = div()
             .relative()
@@ -2995,7 +3125,7 @@ impl Render for Workspace {
                 match event.drag(cx) {
                     DraggedEdge::Left => this.settings.left = (x - 44.).clamp(180., 480.),
                     DraggedEdge::Right => this.settings.right = (width - x).clamp(200., 480.),
-                    DraggedEdge::Middle => this.settings.split = ((x - this.middle.0) / this.middle.1).clamp(0.1, 0.9),
+                    DraggedEdge::Middle => this.split = ((x - this.middle.0) / this.middle.1).clamp(0.1, 0.9),
                 }
                 cx.notify();
             }))

@@ -4,7 +4,7 @@ use std::prelude::v1::test; // gpui exports a `test` macro of its own
 use rubsidian::assets::Assets;
 use rubsidian::editor::{Op, TableOp};
 use rubsidian::markdown;
-use rubsidian::workspace::{self, Cmd, Settings, Workspace};
+use rubsidian::workspace::{self, Cmd, Session, Settings, Workspace};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,10 @@ impl Ui {
     fn sized(settings: Settings, with_vault: bool, width: f32) -> Ui {
         let dir = tempfile::tempdir().unwrap();
         copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault"), dir.path());
+        Ui::start(settings, with_vault, width, dir)
+    }
+
+    fn start(settings: Settings, with_vault: bool, width: f32, dir: tempfile::TempDir) -> Ui {
         let text = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
         let mut cx =
             HeadlessAppContext::with_platform(text, Arc::new(Assets), gpui_platform::current_headless_renderer);
@@ -1044,20 +1048,128 @@ fn sides_keep_their_place() {
     ui.shot("dark-place-2");
 }
 
+impl Ui {
+    /// Starts with a settings file, for `restart`.
+    fn stored(config: &Path) -> Ui {
+        Ui::sized(Settings::load(config.join("state.json")), true, 1280.)
+    }
+
+    /// Ends without a chance to save, like a crash, and starts again.
+    fn restart(self, config: &Path) -> Ui {
+        let Ui { cx, window, workspace, dir } = self;
+        let _ = window;
+        drop(workspace);
+        std::mem::forget(cx);
+        Ui::start(Settings::load(config.join("state.json")), true, 1280., dir)
+    }
+
+    fn session(&mut self) -> Session {
+        self.cx.update(|cx| self.workspace.read(cx).session(cx))
+    }
+}
+
 #[test]
-fn splits_come_back_after_a_restart() {
-    let settings = Settings {
-        tabs: vec!["Gone.md".into(), "Welcome.md".into()],
-        right_tabs: vec!["Welcome.md".into()],
-        active: 2,
-        beside: 1,
-        ..Default::default()
-    };
-    let mut ui = Ui::sized(settings, true, 900.);
-    assert_eq!(ui.open_now(), "Welcome.md");
-    let texts = ui.cx.update(|cx| ui.workspace.read(cx).texts(cx));
-    assert_eq!(texts.len(), 2);
-    ui.shot("dark-split-small");
+fn everything_is_where_it_was_after_a_restart() {
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::stored(config.path());
+    let dir = ui.dir.path().to_path_buf();
+    let long: String = (1..=150).map(|n| format!("Paragraph {n} {}\n\n", "with some more words ".repeat(12))).collect();
+    fs::write(dir.join("Long.md"), &long).unwrap();
+    fs::write(dir.join("Gone.md"), "x").unwrap();
+    let with_pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium").exists();
+    let pages: Vec<_> = (1..=40).map(|n| format!("This is page {n}")).collect();
+    fs::write(dir.join("Paper.pdf"), pdf(&pages)).unwrap();
+    ui.wait(2100);
+    ui.run(note("Gone.md"));
+    ui.run(Cmd::OpenInNewTab("Welcome.md".into()));
+    ui.run(Cmd::OpenInNewTab("Long.md".into()));
+    ui.cx.update(|cx| ui.workspace.update(cx, |w, cx| w.jump(long.find("Paragraph 75 ").unwrap() + 5, cx)));
+    ui.settle();
+    ui.run(Cmd::OpenBeside("Paper.pdf".into()));
+    if with_pdf {
+        ui.drawn();
+        ui.keys("pagedown pagedown pagedown ctrl-= ctrl-= down");
+        ui.drawn();
+    }
+    ui.drag((662., 400.), (720., 400.));
+    ui.run(Cmd::ToggleRight);
+    ui.wait(2100);
+    ui.shot("dark-restart-before");
+    let before = ui.session();
+    assert!(before.tabs.len() == 4 && before.right.is_none() && before.tabs[2].text.top.is_some());
+    fs::remove_file(dir.join("Gone.md")).unwrap();
+
+    let mut ui = ui.restart(config.path());
+    if with_pdf {
+        ui.drawn();
+        assert!(ui.page().0 > 1);
+    }
+    ui.shot("dark-restart-after");
+    assert_eq!(ui.open_now(), "Paper.pdf");
+    let mut after = ui.session();
+    // Only what is gone is missing.
+    after.tabs.insert(0, before.tabs[0].clone());
+    (after.active, after.beside) = (after.active + 1, after.beside + 1);
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    for (a, b) in before.tabs.iter().zip(&mut after.tabs) {
+        if let (Some(a), Some(b)) = (&a.pdf, &mut b.pdf) {
+            assert!(near(a.down, b.down) && near(a.across, b.across) && near(a.zoom, b.zoom), "{a:?} {b:?}");
+            *b = a.clone();
+        }
+    }
+    assert_eq!(before, after);
+    // The caret is where it was, ready to type.
+    ui.keys("f6");
+    ui.type_text("HERE");
+    ui.wait(600);
+    assert!(ui.read("Long.md").contains("ParagHEREraph 75 "));
+
+    // Turned off, a vault opens empty.
+    ui.run(Cmd::Set(option("Go on where you left off"), 0));
+    ui.wait(2100);
+    let mut ui = ui.restart(config.path());
+    assert_eq!(ui.session().tabs, []);
+}
+
+#[test]
+fn vaults_switch_back_and_forth() {
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::stored(config.path());
+    let first = fs::canonicalize(ui.dir.path()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let second = fs::canonicalize(other.path()).unwrap().join("Second project");
+    fs::create_dir(&second).unwrap();
+    fs::write(second.join("Two.md"), "two").unwrap();
+    ui.run(note("Welcome.md"));
+    ui.run(Cmd::OpenBeside("Reference/Formatting.md".into()));
+    ui.keys("ctrl-end");
+    let there = ui.session();
+    // Typed right before switching: it has to arrive in the vault it was typed in.
+    ui.type_text("last words");
+    ui.run(Cmd::GoToVault(second.clone()));
+    assert!(fs::read_to_string(first.join("Reference/Formatting.md")).unwrap().ends_with("last words"));
+    assert_eq!(ui.session().tabs, []);
+    ui.run(note("Two.md"));
+    ui.keys("ctrl-end");
+    ui.type_text("!");
+    ui.keys("ctrl-shift-o");
+    ui.shot("dark-vaults");
+    ui.keys("enter");
+    let back = ui.session();
+    assert_eq!((back.vault.clone(), back.tabs.len(), back.active, back.beside), (first.clone(), 2, there.active, there.beside));
+    assert!(back.tabs[1].right && ui.open_now() == "Reference/Formatting.md");
+    ui.shot("dark-vaults-back");
+    ui.keys("ctrl-shift-o enter");
+    assert_eq!(ui.open_now(), "Two.md");
+    ui.type_text("?");
+    ui.wait(600);
+    assert_eq!(fs::read_to_string(second.join("Two.md")).unwrap(), "two!?");
+    // Typing part of the name finds one; a vault that is gone is not offered.
+    fs::remove_dir_all(&second).unwrap();
+    ui.run(Cmd::GoToVault(first.clone()));
+    assert_eq!(ui.session().vault, first);
+    ui.run(Cmd::GoToVault(second));
+    assert_eq!(ui.session().vault, first);
 }
 
 fn option(title: &str) -> usize {

@@ -21,7 +21,7 @@ building it further. When something here stops being true, fix it in the same ch
 ## Commands
 
     cargo run --release -- sample-vault         # run on the sample notes; without a folder, reopens the last vault
-    cargo test                                  # everything: 19 unit tests and 25 UI tests
+    cargo test                                  # everything: 20 unit tests and 32 UI tests
     cargo test --lib                            # unit tests only, what GitHub runs
     mkdir -p /tmp/s && SHOTS=/tmp/s cargo test  # also saves screenshots: look at them after UI changes
     NOTES=<dir> SHOTS=<dir> cargo test --test ui renders_given_notes   # screenshots of your own notes
@@ -98,6 +98,28 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
 
 Chosen widths are in the settings; `Workspace.shown` is what fits, so the note stays readable in small windows.
 
+### Split
+
+- There are at most two sides. All tabs are in one list, and `Tab.right` says where each is; without a split none is
+  on the right. `active` is the tab in use, and its side is the one commands act on. `beside` is the tab in front on
+  the other side. `show_active` closes the split when the left side runs empty; use `front`, `side` and `neighbor`.
+- One note can be open on both sides. Each has its own `Editor`, and `edited` passes every change on with
+  `Editor::mirror`. They share one undo `History`, since its places only fit the one text, and are saved as one:
+  `dirty` and `saved` are always the same for both. Anything new that changes a tab's text has to keep that up.
+- A click makes its side the one in use (`enter_side`) but leaves the focus to what was clicked. Focusing the text
+  before its own mouse handler runs would show Markdown under the pointer.
+- `Editor.anchor` keeps the text at the top of the view in place when the width changes or the other side types.
+
+### Sessions
+
+- `Session` (in `settings.rs`) is what was open in a vault: tabs, split, sidebars, open folders and the place in each
+  tab. Each vault has its own file in `vaults/` next to `state.json`, so two windows do not overwrite each other. These
+  files are also the list of recent vaults (`recent_vaults`).
+- `remember` stores it when something changed: every 2 seconds, when switching vaults and at the end. When the desktop
+  closes the window, the view is gone before `on_app_quit`, so `on_window_should_close` does it.
+- `restore` brings it back. Places are kept as text offsets (`Editor::place`) or fractions of a page (`PdfView::place`),
+  never pixels from the top, so they hold in a window of another size. Undo steps are not kept.
+
 ### Images
 
 - Supported: `![[name.png]]`, `![[name.png|300]]`, `![alt](path.png)` with percent-encoding.
@@ -129,7 +151,7 @@ invisible placeholder characters as wide as the formula (`Formula::placeholder`)
 
 ### Settings
 
-Stored in `$XDG_CONFIG_HOME/rubsidian/state.json`, or `~/.config/rubsidian/state.json`, with the open tabs.
+Stored in `$XDG_CONFIG_HOME/rubsidian/state.json`, or `~/.config/rubsidian/state.json`.
 To add one:
 
 1. Add a field to `Settings` and its default. Old files keep loading (`serde(default)`).

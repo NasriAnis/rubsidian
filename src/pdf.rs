@@ -1,6 +1,7 @@
 //! PDF files. PDFium does the reading and drawing on a thread of its own, because it can only
 //! do one thing at a time and a page may take a while; `PdfView` is the scrolling column of
 //! pages. Only the strips of pages near the screen are drawn and kept.
+use crate::settings::PdfPlace;
 use crate::theme::Theme;
 use crate::ui::{Grab, bind, scrollbar};
 use futures_channel::oneshot;
@@ -292,8 +293,8 @@ pub struct PdfView {
     /// Strips that could not be drawn; not to be tried over and over.
     failed: HashSet<Piece>,
     glyphs: HashMap<usize, Rc<Vec<Glyph>>>,
-    /// The page to go to once pages have places.
-    pending: Option<usize>,
+    /// Where to go once pages have places.
+    pending: Option<PdfPlace>,
     selected: Option<(Spot, Spot)>,
     dragging: bool,
     busy: Option<Task<()>>,
@@ -415,9 +416,40 @@ impl PdfView {
     pub fn go_to(&mut self, page: usize, cx: &mut Context<Self>) {
         match self.places.get(page.min(self.places.len().saturating_sub(1))) {
             Some(place) => self.scroll_to(point(self.scroll.offset().x, px(GAP) - place.top())),
-            None => self.pending = Some(page),
+            None => self.pending = Some(PdfPlace { page, zoom: self.zoom, ..Default::default() }),
         }
         cx.notify();
+    }
+
+    /// Where the reader is, for `go_back_to`.
+    pub fn place(&self) -> Option<PdfPlace> {
+        if self.pending.is_some() || self.places.is_empty() {
+            return self.pending.clone();
+        }
+        let offset = self.scroll.offset();
+        let page = self.page_at(-offset.y);
+        let shown = self.places[page];
+        Some(PdfPlace {
+            page,
+            down: (-offset.y - shown.top()) / shown.size.height,
+            across: -offset.x / self.extent().width,
+            zoom: self.zoom,
+        })
+    }
+
+    /// Returns to a place from before, once the pages are there.
+    pub fn go_back_to(&mut self, place: PdfPlace, cx: &mut Context<Self>) {
+        cx.notify();
+        if place.zoom.is_finite() {
+            self.zoom = place.zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        }
+        self.arrange();
+        let Some(shown) = self.places.get(place.page.min(self.places.len().saturating_sub(1))) else {
+            self.pending = Some(place);
+            return;
+        };
+        let down = shown.top() + shown.size.height * place.down;
+        self.scroll_to(point(-self.extent().width * place.across, -down));
     }
 
     /// Changes the zoom so that what is at `focus`, a point in the view, stays there.
@@ -637,8 +669,8 @@ impl PdfView {
                             this.sizes = sizes;
                             this.state = State::Ready;
                             this.arrange();
-                            if let Some(page) = this.pending.take() {
-                                this.go_to(page, cx);
+                            if let Some(place) = this.pending.take() {
+                                this.go_back_to(place, cx);
                             }
                         }
                         Err(failure) => this.state = State::Failed(failure),
@@ -712,17 +744,12 @@ impl PdfView {
         let view = self.scroll.bounds().size;
         if view != self.view && view.width > px(0.) {
             // Stay at the same page when the window or a sidebar changes size.
-            let at = self.places.get(self.current_page()).map(|old| {
-                let page = self.current_page();
-                (page, (-self.scroll.offset().y - old.top()) / old.size.height)
-            });
+            let place = self.place();
+            self.pending = None;
             self.view = view;
             self.arrange();
-            if let Some((page, part)) = at {
-                let new = self.places[page];
-                self.scroll_to(point(self.scroll.offset().x, -(new.top() + new.size.height * part)));
-            } else if let Some(page) = self.pending.take_if(|_| !self.places.is_empty()) {
-                self.go_to(page, cx);
+            if let Some(place) = place {
+                self.go_back_to(place, cx);
             }
             cx.notify();
             // The new sizes show from the next frame on.
