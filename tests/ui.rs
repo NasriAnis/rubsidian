@@ -690,6 +690,104 @@ fn random_editing_never_breaks_a_table() {
     }
 }
 
+/// Films the tour in the README: `DEMO=<dir>` gets numbered frames and `frames.txt`, which
+/// `assets/demo/make.py` turns into the GIF.
+struct Film {
+    ui: Ui,
+    dir: PathBuf,
+    caption: &'static str,
+    frames: Vec<String>,
+}
+
+impl Film {
+    fn hold(&mut self, ms: u32) {
+        let image = self.ui.cx.capture_screenshot(self.ui.window).unwrap();
+        let name = format!("{:04}.png", self.frames.len());
+        let small = image::imageops::thumbnail(&image, 1100, 820);
+        small.save(self.dir.join(&name)).unwrap();
+        self.frames.push(format!("{name}\t{ms}\t{}", self.caption));
+    }
+
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            self.ui.type_text(&c.to_string());
+            self.hold(60);
+        }
+    }
+
+    fn press(&mut self, key: &'static str, ms: u32) {
+        self.ui.keys(key);
+        self.hold(ms);
+    }
+}
+
+#[test]
+fn films_the_demo() {
+    let Some(dir) = std::env::var_os("DEMO").map(PathBuf::from) else { return };
+    let mut ui = Ui::sized(Settings::default(), false, 1100.);
+    let vault = ui.dir.path().join("My vault");
+    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault"), &vault);
+    let workspace = ui.workspace.clone();
+    ui.cx
+        .update_window(ui.window, |_, window, cx| workspace.update(cx, |w, cx| w.open_vault(vault, window, cx)))
+        .unwrap();
+    ui.settle();
+    let mut film = Film { ui, dir, caption: "Rubsidian: a native Markdown vault editor", frames: vec![] };
+    film.hold(1800);
+
+    film.caption = "Markdown is styled as you type";
+    film.ui.run(Cmd::CreateNamed("Orbit notes".into()));
+    film.hold(500);
+    film.write("## Getting started");
+    film.press("enter", 200);
+    film.write("Some **bold** text and `code`, linked to ");
+    film.caption = "Link notes with completion";
+    film.write("[[Gar");
+    film.hold(900);
+    film.press("enter", 700);
+    film.press("enter", 100);
+
+    film.caption = "LaTeX formulas, with a preview while you write";
+    film.write("$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$");
+    film.hold(700);
+    film.press("enter", 1200);
+
+    film.caption = "Tables are edited in place";
+    film.ui.run(Cmd::Editor(Op::InsertTable));
+    film.hold(500);
+    for (i, cell) in ["Planet", "Moons", "Mars", "2", "Saturn", "$> 100$"].into_iter().enumerate() {
+        if i > 0 {
+            film.press("tab", 250);
+        }
+        film.write(cell);
+    }
+    film.hold(500);
+    film.press("down", 900);
+
+    film.caption = "Paste images with Ctrl+V; they are saved in the vault";
+    let logo = image::load_from_memory(rubsidian::assets::LOGO).unwrap().thumbnail(130, 130).to_rgba8();
+    let mut png = std::io::Cursor::new(Vec::new());
+    logo.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    film.ui.copy_item(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png.into_inner())));
+    film.press("enter", 300);
+    film.press("ctrl-v", 1000);
+    film.press("enter", 1500);
+
+    film.caption = "Jump to any note with Ctrl+O";
+    film.press("ctrl-o", 600);
+    film.write("form");
+    film.hold(500);
+    film.press("enter", 1800);
+
+    film.caption = "Make it yours in the settings";
+    film.press("ctrl-,", 1500);
+    let theme = option("Theme");
+    film.ui.run(Cmd::Set(theme, 1));
+    film.hold(1300);
+    film.press("escape", 2000);
+    fs::write(film.dir.join("frames.txt"), film.frames.join("\n")).unwrap();
+}
+
 /// `NOTES=<dir> SHOTS=<dir>` renders every note in a folder, a screenful at a time.
 #[test]
 fn renders_given_notes() {

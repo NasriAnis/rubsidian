@@ -2,14 +2,39 @@
 
 # Rubsidian
 
-A small, native Markdown vault editor written in Rust on [gpui](https://crates.io/crates/gpui).
+**A fast, simple Markdown vault editor that uses about 60 MB of memory.**
+Native, written in Rust on [gpui](https://crates.io/crates/gpui), with no browser inside.
 The workflow is the one Obsidian users know (a folder of Markdown files, wikilinks, live preview);
 the look, icon and name are its own.
+
+![A tour: typing Markdown, linking notes, formulas, tables, pasting an image, and settings](assets/demo/demo.gif)
 
     cargo run --release                 # reopens the last vault
     cargo run --release -- ~/my-vault   # opens a folder
 
 On Linux, `./install-linux.sh` adds the program, its icon and a menu entry for your user.
+
+## Light, fast, simple
+
+Many note apps, Obsidian included, run on Electron, which brings a whole web browser along.
+Rubsidian is one native program that draws its own window.
+
+| Same vault of 1,000 notes | Rubsidian | Obsidian 1.16.2 |
+| --- | --- | --- |
+| Memory | **about 60 MB** | about 410 MB |
+| Window appears after | **0.2 s** | 0.5 s |
+| Processes | **1** | 7 |
+
+- **Light:** about a seventh of the memory, which leaves more for everything else you have open.
+- **Fast:** the window appears in a fraction of a second, with no loading screen.
+- **Simple:** the essentials, ready to use. No plugins to pick, no account, and your notes stay plain files.
+
+If you rely on plugins, sync, canvas or a phone app, Obsidian does far more. Both open the same folder,
+so you can use either.
+
+<sub>Measured on Linux (Wayland, Core i7-1355U) with default settings, no plugins and no note open. Memory is the
+proportional set size of all processes, 16 seconds after start, without graphics memory. Start time is the median
+of four warm starts, until the first frame. Your numbers will differ.</sub>
 
 ## What it does
 
@@ -40,7 +65,7 @@ If a note changes on disk while you edit it, the other version is kept as `<name
 
 `vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `editor.rs` text editing and painting,
 `workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
-also saves screenshots.
+also saves screenshots. The tour above is filmed the same way, see `assets/demo/make.py`.
 
 The logo is drawn for Rubsidian. Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
 Math is laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) with the KaTeX fonts (OFL).
