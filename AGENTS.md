@@ -31,7 +31,7 @@ building it further. When something here stops being true, fix it in the same ch
     python3 assets/logo/draw.py                 # redraw the logo and export every icon format
 
 Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui films_the_demo`, then
-`python3 assets/demo/make.py /tmp/demo`.
+`python3 assets/demo/make.py /tmp/demo`. It needs PDFium. Look at the frames before using the result.
 
 `SHOTS`, `NOTES` and `DEMO` folders must exist. The UI tests need a GPU, so GitHub does not run them: run them yourself.
 

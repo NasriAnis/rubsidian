@@ -653,16 +653,22 @@ fn pictures_open_and_stay_untouched() {
 
 /// A PDF with a line of text for each entry, one page each.
 fn pdf(pages: &[String]) -> Vec<u8> {
+    let page = |text| format!("BT /F 24 Tf 72 700 Td ({text}) Tj 0 -40 Td (second line) Tj ET 1 0 0 rg 72 100 200 100 re f");
+    pdf_of((595, 842), &pages.iter().map(page).collect::<Vec<_>>())
+}
+
+/// A PDF of what these commands draw on each page. The fonts are F and, in bold, B.
+fn pdf_of((width, height): (u32, u32), pages: &[String]) -> Vec<u8> {
     let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
     let mut objects = vec![
         "<</Type/Catalog/Pages 2 0 R>>".to_string(),
         format!("<</Type/Pages/Count {}/Kids[{kids}]>>", pages.len()),
         "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_string(),
     ];
-    for (i, text) in pages.iter().enumerate() {
-        let stream = format!("BT /F 24 Tf 72 700 Td ({text}) Tj 0 -40 Td (second line) Tj ET 1 0 0 rg 72 100 200 100 re f");
+    for (i, stream) in pages.iter().enumerate() {
         objects.push(format!(
-            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F 3 0 R>>>>/Contents {} 0 R>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]/Resources<</Font<</F 3 0 R\
+             /B<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>>>>>/Contents {} 0 R>>",
             5 + 2 * i
         ));
         objects.push(format!("<</Length {}>>stream\n{stream}\nendstream", stream.len()));
@@ -690,6 +696,13 @@ impl Ui {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("the PDF never finished");
+    }
+
+    /// The same for one on the side that is not in use.
+    fn drawn_beside(&mut self) {
+        self.run(Cmd::OtherSide);
+        self.drawn();
+        self.run(Cmd::OtherSide);
     }
 
     fn page(&mut self) -> (usize, usize) {
@@ -1309,7 +1322,7 @@ impl Film {
     fn write(&mut self, text: &str) {
         for c in text.chars() {
             self.ui.type_text(&c.to_string());
-            self.hold(60);
+            self.hold(50);
         }
     }
 
@@ -1317,21 +1330,74 @@ impl Film {
         self.ui.keys(key);
         self.hold(ms);
     }
+
+    /// Moves the mouse over the PDF with the button held, `from` the left edge of a line to its right.
+    fn select(&mut self, y: f32, from: f32, to: f32) {
+        let button = MouseButton::Left;
+        for step in 0..=9 {
+            let position = point(px(from + (to - from) * step as f32 / 8.), px(y));
+            let event = match step {
+                0 => PlatformInput::MouseDown(MouseDownEvent { button, position, click_count: 1, ..Default::default() }),
+                9 => PlatformInput::MouseUp(MouseUpEvent { button, position, click_count: 1, ..Default::default() }),
+                _ => PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), ..Default::default() }),
+            };
+            self.ui.cx.update_window(self.ui.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            self.ui.settle();
+            self.hold(70);
+        }
+    }
+}
+
+/// A short paper to read in the tour.
+fn paper() -> Vec<u8> {
+    let text = |lines: &[&str]| lines.iter().map(|line| format!("({line}) Tj 0 -21 Td ")).collect::<String>();
+    let ellipse = |x: f32, y: f32, w: f32, h: f32| {
+        let (a, b) = (w * 0.5523, h * 0.5523);
+        format!(
+            "{} {y} m {} {} {} {} {x} {} c {} {} {} {} {} {y} c {} {} {} {} {x} {} c {} {} {} {} {} {y} c ",
+            x + w, x + w, y + b, x + a, y + h, y + h, x - a, y + h, x - w, y + b, x - w,
+            x - w, y - b, x - a, y - h, y - h, x + a, y - h, x + w, y - b, x + w
+        )
+    };
+    let first = format!(
+        "BT 0.11 0.10 0.09 rg /B 27 Tf 36 530 Td (Orbits, briefly) Tj /F 14.5 Tf 0 -40 Td {} ET \
+         1.2 w 0.45 G {} S 0.89 0.65 0.21 rg {} f 0.72 0.31 0.16 rg {} f \
+         BT 0.45 g /F 11.5 Tf 36 178 Td (Figure 1. The Sun sits at one focus.) Tj ET \
+         BT 0.11 0.10 0.09 rg /F 14.5 Tf 36 140 Td {} ET",
+        text(&["Planets move in ellipses around the Sun.", "The closer one gets, the faster it goes, so", "equal times sweep out equal areas."]),
+        ellipse(210., 300., 150., 88.), ellipse(302., 300., 15., 15.), ellipse(94., 356., 7., 7.),
+        text(&["Most of these ellipses are nearly circles.", "That of Mercury is the most stretched."]),
+    );
+    let second = format!(
+        "BT 0.11 0.10 0.09 rg /B 20 Tf 36 530 Td (How long is a year?) Tj /F 14.5 Tf 0 -36 Td {} ET",
+        text(&["The square of the period grows with the", "cube of the distance to the Sun.", "", "Mercury      88 days", "Earth          365 days", "Mars           687 days"]),
+    );
+    pdf_of((420, 594), &[first, second])
 }
 
 #[test]
 fn films_the_demo() {
     let Some(dir) = std::env::var_os("DEMO").map(PathBuf::from) else { return };
-    let mut ui = Ui::sized(Settings::default(), false, 1100.);
-    let vault = ui.dir.path().join("My vault");
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::sized(Settings::load(config.path().join("state.json")), false, 1100.);
+    let home = ui.dir.path().to_path_buf();
+    // The list of vaults shows where they are. SAFETY: nothing else reads it at this moment.
+    unsafe { std::env::set_var("HOME", &home) };
+    let (vault, garden) = (home.join("My vault"), home.join("Garden journal"));
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault"), &vault);
-    let workspace = ui.workspace.clone();
-    ui.cx
-        .update_window(ui.window, |_, window, cx| workspace.update(cx, |w, cx| w.open_vault(vault, window, cx)))
-        .unwrap();
-    ui.settle();
+    fs::write(vault.join("Orbits.pdf"), paper()).unwrap();
+    fs::create_dir(&garden).unwrap();
+    fs::write(garden.join("April.md"), "## This week\n\n- [x] Order seeds\n- [x] Mend the fence\n- [ ] Sow basil, see [[Beds]]\n- [ ] Water the tomatoes\n\n> [!tip] Frost\n> Cover the seedlings on cold nights.\n").unwrap();
+    fs::write(garden.join("Beds.md"), "| Bed | Now | Next |\n|---|---|---|\n| North | Peas | Kale |\n| South | Tomato | Garlic |\n\nEach bed is **1.2 m** wide.\n").unwrap();
+    // This one was used before, with a note on each side.
+    ui.run(Cmd::GoToVault(garden));
+    ui.run(note("April.md"));
+    ui.run(Cmd::OpenBeside("Beds.md".into()));
+    ui.run(Cmd::ToggleRight);
+    ui.run(Cmd::GoToVault(vault));
+    ui.run(Cmd::ToggleRight);
     let mut film = Film { ui, dir, caption: "Rubsidian: a native Markdown vault editor", frames: vec![] };
-    film.hold(1800);
+    film.hold(1500);
 
     film.caption = "Markdown is styled as you type";
     film.ui.run(Cmd::CreateNamed("Orbit notes".into()));
@@ -1353,7 +1419,7 @@ fn films_the_demo() {
     film.caption = "Tables are edited in place";
     film.ui.run(Cmd::Editor(Op::InsertTable));
     film.hold(500);
-    for (i, cell) in ["Planet", "Moons", "Mars", "2", "Saturn", "$> 100$"].into_iter().enumerate() {
+    for (i, cell) in ["Planet", "Moons", "Mars", "2"].into_iter().enumerate() {
         if i > 0 {
             film.press("tab", 250);
         }
@@ -1368,21 +1434,43 @@ fn films_the_demo() {
     logo.write_to(&mut png, image::ImageFormat::Png).unwrap();
     film.ui.copy_item(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png.into_inner())));
     film.press("enter", 300);
-    film.press("ctrl-v", 1000);
-    film.press("enter", 1500);
+    film.press("ctrl-v", 1300);
+    film.press("enter", 300);
 
-    film.caption = "Jump to any note with Ctrl+O";
-    film.press("ctrl-o", 600);
-    film.write("form");
+    film.caption = "Open a PDF next to your notes";
+    film.ui.run(Cmd::ToggleRight);
+    film.hold(400);
+    film.press("ctrl-\\", 800);
+    film.press("ctrl-o", 300);
+    film.write("orbits");
     film.hold(500);
-    film.press("enter", 1800);
+    film.ui.keys("enter");
+    film.ui.drawn();
+    film.hold(1700);
+    film.caption = "Copy from one side to the other";
+    film.select(176., 757., 1010.);
+    film.hold(500);
+    film.ui.keys("ctrl-c");
+    assert_eq!(film.ui.copied(), "Planets move in ellipses around the Sun.");
+    film.press("f6", 500);
+    film.write("> ");
+    film.press("ctrl-v", 1500);
+
+    film.caption = "Switch between vaults with Ctrl+Shift+O";
+    film.press("ctrl-shift-o", 1300);
+    film.press("enter", 1900);
+    film.caption = "Each one opens the way you left it";
+    film.press("ctrl-shift-o", 700);
+    film.ui.keys("enter");
+    film.ui.drawn_beside();
+    film.hold(2200);
 
     film.caption = "Make it yours in the settings";
     film.press("ctrl-,", 1500);
     let theme = option("Theme");
     film.ui.run(Cmd::Set(theme, 1));
     film.hold(1300);
-    film.press("escape", 2000);
+    film.press("escape", 2200);
     fs::write(film.dir.join("frames.txt"), film.frames.join("\n")).unwrap();
 }
 

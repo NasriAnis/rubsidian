@@ -7,7 +7,7 @@ Native, written in Rust on [gpui](https://crates.io/crates/gpui), with no browse
 The workflow is the one Obsidian users know (a folder of Markdown files, wikilinks, live preview);
 the look, icon and name are its own.
 
-![A tour: typing Markdown, linking notes, formulas, tables, pasting an image, and settings](assets/demo/demo.gif)
+![A tour: typing Markdown, linking notes, formulas, tables, pasting an image, copying from a PDF beside a note, switching vaults, and settings](assets/demo/demo.gif)
 
 ## Download
 
@@ -53,6 +53,11 @@ so you can use either.
 <sub>Measured on Linux (Wayland, Core i7-1355U) with default settings, no plugins and no note open. Memory is the
 proportional set size of all processes, 16 seconds after start, without graphics memory. Start time is the median
 of four warm starts, until the first frame. Your numbers will differ.</sub>
+
+## Private
+
+Everything stays on your computer. Notes are plain files in the folder you choose, and settings are saved on your own
+machine. Rubsidian collects no data: there is no account, no tracking and no telemetry.
 
 ## What it does
 
