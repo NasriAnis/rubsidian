@@ -7,5 +7,6 @@ pub mod settings;
 mod table;
 pub mod theme;
 pub mod ui;
+pub mod update;
 pub mod vault;
 pub mod workspace;

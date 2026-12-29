@@ -1,6 +1,6 @@
 [package]
 name = "rubsidian"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "A small, native Markdown vault editor built on gpui"
 license = "GPL-3.0-only"
@@ -21,6 +21,10 @@ ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 futures-channel = "0.3.34"
+# For updates. With ring, as the usual aws-lc needs more than Rust to build.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 
 [build-dependencies]
 winresource = "0.1"

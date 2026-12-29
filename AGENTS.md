@@ -3,7 +3,7 @@
 A native Markdown vault editor in Rust on gpui. It has Obsidian's layout and workflow, with its own name,
 colors, icon and wording. Repo: https://github.com/NasriAnis/rubsidian
 
-State on 2026-12-28: version 1.0.0, tags `v0.1.0`, `v0.1.1` and `v1.0.0`. `README.md` is for users; this file is for
+State on 2026-12-29: version 1.1.0, tags `v0.1.0`, `v0.1.1`, `v1.0.0` and `v1.1.0`. `README.md` is for users; this file is for
 building it further. When something here stops being true, fix it in the same change.
 
 ## What the owner asked for
@@ -22,12 +22,13 @@ building it further. When something here stops being true, fix it in the same ch
 ## Commands
 
     cargo run --release -- sample-vault         # run on the sample notes; without a folder, reopens the last vault
-    cargo test                                  # everything: 20 unit tests and 32 UI tests
+    cargo test                                  # everything: 28 unit tests and 34 UI tests
     cargo test --lib                            # unit tests only, what GitHub runs
     mkdir -p /tmp/s && SHOTS=/tmp/s cargo test  # also saves screenshots: look at them after UI changes
     NOTES=<dir> SHOTS=<dir> cargo test --test ui renders_given_notes   # screenshots of your own notes
     scripts/get-pdfium.sh                       # once: fetches PDFium into vendor/, for opening PDF files
     cargo build --release && ./install-linux.sh # install for the current user
+    scripts/update-key.sh                       # once, by the owner: the key that signs updates
     python3 assets/logo/draw.py                 # redraw the logo and export every icon format
 
 Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui films_the_demo`, then
@@ -48,6 +49,8 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
 | `src/pdf.rs` | PDF files: the thread PDFium runs on, and `PdfView`, the column of pages |
 | `src/vault.rs` | Files, links, search, backlinks, attachments, renames, trash. No UI |
 | `src/settings.rs` | `Settings` (stored) and `OPTIONS` (what the settings window shows) |
+| `src/update.rs` | New versions: finding, checking and installing them. No UI |
+| `installer-windows.iss` | The Windows installer (Inno Setup) |
 | `src/theme.rs` | The "Oxide" colors, dark and light |
 | `src/ui.rs` | Small helpers: icons, tooltips, scrollbar, `bind` |
 | `src/assets.rs` | Embedded icons, fonts, logo |
@@ -163,6 +166,22 @@ The window draws itself from `OPTIONS`. Changes arrive as `Cmd::Set(index, value
 
 To add a command: a `Cmd` variant, its case in `run`, and if wanted an entry in the palette list and in `KEYS`.
 
+### Updates
+
+- A release has `update.txt` (version and SHA-256 of each file) and `update.txt.sig`, an Ed25519 signature of it, both
+  made by `scripts/sign-release.sh`. `Updater` accepts nothing that does not fit the key in `assets/update.pub`.
+- **While `assets/update.pub` is empty, there are no updates**: the program never looks, and releases have no list. The
+  owner makes the key once with `scripts/update-key.sh`. It can never be changed for copies already installed, and if the
+  private half is lost, they can never be updated again.
+- `Place` is how this copy was installed. Linux: only `~/.local/bin/rubsidian`, by running the `install-linux.sh` of the
+  new version. macOS: swaps the whole `.app`, from the `.tar.gz` and not the `.dmg`. Windows: runs the new installer with
+  `/SILENT /update=1`, which waits for us to end and starts the new version. `Loose` copies get a link to the download
+  page; `Foreign` ones (built from source, from a package manager) are only looked after when asked.
+- A new version has to answer `--version` before it replaces anything on Linux and macOS, as it may need a newer glibc.
+  Keep that option working, and `install-linux.sh` able to run without questions: older versions depend on both.
+- It looks 10 seconds after start if the last time was over a day ago. "Not now" is for a week, or until a newer version.
+- Tests make their own key and server (`updates_only_when_told_to`). Nothing in them goes online.
+
 ## Look
 
 - Dark: background `#1d1a18`, accent copper `#e0784a`. Light: `#fffdfa` and `#b9502a`. Take colors from
@@ -192,7 +211,7 @@ Add a test for each behavior you add or fix. Never test on someone's real vault.
 
 `.github/workflows/build.yml` runs on every push to `main`, on pull requests and on tags. It runs the unit
 tests and builds Linux x86_64, macOS arm64 and Windows x86_64. **Pushing a tag `v*` also publishes a GitHub
-release with the three downloads.** To release:
+release with the downloads, which installed copies then offer as an update.** The tag has to match `Cargo.toml`. To release:
 
 1. Change `version` in `Cargo.toml`, run `cargo check` (updates `Cargo.lock`; the build uses `--locked`), commit, push.
 2. When that build is green: `git tag -a v0.1.2 -m "Rubsidian 0.1.2" && git push origin v0.1.2`.
@@ -201,9 +220,10 @@ The macOS app is for Apple Silicon but built on an Intel machine (`macos-26-inte
 Apple Silicon machines were often dropped after 15 minutes ("not acquired by Runner"). If a macOS build is still
 missing, the release goes out without it; `gh run rerun <run> --failed` builds it and adds it to the release.
 
-What is in the downloads: Linux has the program, icon, menu entry and `install-linux.sh`; macOS has
-`Rubsidian.app` (ad-hoc signed); Windows has the `.exe`. On Wayland the taskbar icon comes from the installed
-`rubsidian.desktop`, found through the app id `rubsidian`; keep those names the same.
+What is in the downloads: Linux has the program, icon, menu entry and `install-linux.sh`; macOS has `Rubsidian.app`
+(ad-hoc signed), as a `.dmg` for people and a `.tar.gz` for updates; Windows has an installer, tried out by the
+workflow, and a zip. Never rename them: installed copies look for these names. On Wayland the taskbar icon comes from
+the installed `rubsidian.desktop`, found through the app id `rubsidian`; keep those names the same.
 
 ## Measurements
 
@@ -224,23 +244,19 @@ very large notes, memory with notes open.
 
 ## Known limits
 
-- Images from the web, SVG and AVIF, and images in table cells, show as links.
-- Table alignment (`:---:`) is kept in the file but not shown.
-- Backlinks of notes only count `[[wikilinks]]`, not `[text](note.md)` links. Those of pictures and PDFs count both.
+- Images from the web, SVG and AVIF show as links.
 - PDFs: no search inside, clickable links, outline, password entry or embedding in notes. A file that changes on
   disk shows its new content when its tab is opened again. PDFium runs in our process: a file that crashes it takes
   the app along.
 - The picture view fits the window; it has no zoom.
-- Moving a note to another folder does not adjust the relative Markdown image links inside it.
 - `\color` in formulas is ignored.
 - No plugins, sync, canvas, graph or mobile version.
 - Developed on Linux only. The macOS and Windows builds compile on GitHub, but nobody has reported running
   them. Real Ctrl+V from other programs is only covered by simulated clipboard tests.
+- Updating was tried for real on Linux only. macOS may refuse to let the app replace itself; it then says so and links to
+  the download page.
 - The programs are not signed with a paid certificate, so Windows and macOS warn at first start.
 
 ## Ideas, none of them started
 
-- A Windows installer with a Start menu entry and uninstaller, and a macOS `.dmg`, built by the workflow.
-- Backlinks from Markdown links; fixing image links when a note moves.
-- Showing table alignment and images in cells.
 - More settings, as the owner names them.

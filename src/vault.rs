@@ -292,18 +292,31 @@ impl Vault {
             return found;
         }
         let mut resolved = HashMap::new();
+        let target_stem = stem(target).to_lowercase();
         for (path, note) in &self.notes {
             if path == target {
                 continue;
             }
-            for range in wikilinks(&note.text) {
-                let inner = &note.text[range.clone()];
-                let name = inner.split('|').next().unwrap_or("");
-                let hit = resolved
-                    .entry(name.to_lowercase())
-                    .or_insert_with(|| self.resolve(name).as_deref() == Some(target));
-                if *hit {
-                    found.push(mention(path, &note.text, range.start - 2..range.end + 2));
+            for link in markdown::addresses(&note.text) {
+                let raw = &note.text[link.address.clone()];
+                if link.wikilink {
+                    let hit = resolved
+                        .entry(raw.to_lowercase())
+                        .or_insert_with(|| self.resolve(raw).as_deref() == Some(target));
+                    if *hit {
+                        found.push(mention(path, &note.text, link.link));
+                    }
+                } else {
+                    if raw.contains("://") || raw.starts_with("mailto:") || raw.starts_with('#') {
+                        continue;
+                    }
+                    let addr = raw.split('#').next().unwrap_or("");
+                    if addr.is_empty() || !decode(addr).to_lowercase().contains(&target_stem) {
+                        continue;
+                    }
+                    if self.resolve_from(path, addr).as_deref() == Some(target) {
+                        found.push(mention(path, &note.text, link.link));
+                    }
                 }
             }
         }
@@ -387,19 +400,68 @@ impl Vault {
     /// Rewrites every link that resolves to `from` so it names `to`. Call before
     /// the file itself is moved. Returns the edited notes with their new text.
     pub fn relink(&self, from: &Path, to: &Path) -> Vec<(PathBuf, String)> {
+        self.relink_notes(&|path| if path == from { to.to_path_buf() } else { path.to_path_buf() })
+    }
+
+    /// Rewrites wikilinks and Markdown links to notes that `moved` gives a new path, as well as
+    /// relative Markdown note links inside moved notes. Call before moving anything.
+    pub fn relink_notes(&self, moved: &dyn Fn(&Path) -> PathBuf) -> Vec<(PathBuf, String)> {
         let mut edits = Vec::new();
         for (path, note) in &self.notes {
+            let note_to = moved(path);
+            let note_moved_dir = note_to.parent() != path.parent();
             let mut out = String::new();
             let mut copied = 0;
-            for range in wikilinks(&note.text) {
-                let inner = &note.text[range.clone()];
-                let end = inner.find(['|', '#']).unwrap_or(inner.len());
-                let name = &inner[..end];
-                let new = if name.contains('/') { link_path(to) } else { stem(to) };
-                if !new.eq_ignore_ascii_case(name) && self.resolve(name).as_deref() == Some(from) {
-                    out.push_str(&note.text[copied..range.start]);
-                    out.push_str(&new);
-                    copied = range.start + end;
+            for link in markdown::addresses(&note.text) {
+                let raw = &note.text[link.address.clone()];
+                if link.wikilink {
+                    let Some(target) = self.resolve(raw) else { continue };
+                    let to = moved(&target);
+                    if to == target {
+                        continue;
+                    }
+                    let new = if raw.contains('/') { link_path(&to) } else { stem(&to) };
+                    if !new.eq_ignore_ascii_case(raw) {
+                        out.push_str(&note.text[copied..link.address.start]);
+                        out.push_str(&new);
+                        copied = link.address.start + raw.len();
+                    }
+                } else {
+                    if raw.contains("://") || raw.starts_with("mailto:") || raw.starts_with('#') {
+                        continue;
+                    }
+                    let old = raw.split('#').next().unwrap_or("");
+                    if old.is_empty() {
+                        continue;
+                    }
+                    let Some(target) = self.resolve_from(path, old) else { continue };
+                    let to = moved(&target);
+                    let plain = decode(old);
+                    let has_md = plain.len() >= 3 && plain[plain.len() - 3..].eq_ignore_ascii_case(".md");
+                    let has_slash = plain.contains('/');
+                    if to == target {
+                        if !note_moved_dir || (!has_slash && !has_md) {
+                            continue;
+                        }
+                        let beside_ok = beside(path, &plain)
+                            .is_some_and(|p| self.resolve(&link_path(&p)).as_deref() == Some(target.as_path()));
+                        if !beside_ok {
+                            continue;
+                        }
+                    }
+                    let new = if has_md {
+                        address(&note_to, &to)
+                    } else if has_slash {
+                        let full = address(&note_to, &to);
+                        full.strip_suffix(".md").unwrap_or(&full).to_string()
+                    } else {
+                        encode(&stem(&to))
+                    };
+                    if old != new && decode(old) != decode(&new) {
+                        out.push_str(&note.text[copied..link.address.start]);
+                        out.push_str(&new);
+                        copied = link.address.start + old.len();
+                    }
                 }
             }
             if copied > 0 {
@@ -410,13 +472,18 @@ impl Vault {
         edits
     }
 
-    /// Like `relink`, for the pictures and other files that `moved` gives a new path.
+    /// Like `relink`, for the pictures and other files that `moved` gives a new path, and
+    /// relative Markdown file links inside notes that moved to another folder.
     pub fn relink_files(&self, moved: &dyn Fn(&Path) -> PathBuf) -> Vec<(PathBuf, String)> {
         let mut edits = Vec::new();
-        if self.files.iter().all(|file| moved(file) == *file) {
+        let any_file_moved = self.files.iter().any(|file| moved(file) != *file);
+        let any_note_moved_dir = self.notes.keys().any(|note| moved(note).parent() != note.parent());
+        if !any_file_moved && !any_note_moved_dir {
             return edits;
         }
         for (path, note) in &self.notes {
+            let note_to = moved(path);
+            let note_moved_dir = note_to.parent() != path.parent();
             let mut out = String::new();
             let mut copied = 0;
             for link in markdown::addresses(&note.text) {
@@ -428,10 +495,17 @@ impl Vault {
                 let file = full.strip_prefix(&self.root).unwrap_or(&full);
                 let to = moved(file);
                 if to == file {
-                    continue;
+                    if link.wikilink || !note_moved_dir {
+                        continue;
+                    }
+                    let plain = decode(old);
+                    let beside_ok = beside(path, &plain).is_some_and(|p| p == file);
+                    if !beside_ok {
+                        continue;
+                    }
                 }
                 let new = if !link.wikilink {
-                    address(&moved(path), &to)
+                    address(&note_to, &to)
                 } else {
                     let taken = self.files.iter().any(|f| f != file && f.file_name() == to.file_name());
                     if old.contains('/') || taken { link_path(&to) } else { label(&to) }
@@ -583,6 +657,52 @@ mod tests {
         assert_eq!(v.backlinks(&beta).len(), 3);
         let edits = v.relink(&beta, Path::new("sub/Gamma.md"));
         assert_eq!(edits[0].1, "see [[Gamma]] and [[Gamma|x]], [[sub/Gamma#h]] not [[Other]]");
+    }
+
+    #[test]
+    fn markdown_backlinks_and_move_relinking() {
+        let (_dir, v) = vault(&[
+            ("CPU/a.md", "see [b](b.md#h) [p](../Pics/old.png) [d](../Pics/a.pdf#page=2) [w](https://x.y/b.md) [m](mailto:b@x.y) [s](#b) [[b\\|tbl]]"),
+            ("CPU/b.md", "plain"),
+            ("root.md", "[a](CPU/a.md) [b](CPU/b.md#top) [[CPU/b]] ![img](Pics/old.png)"),
+            ("Pics/old.png", ""),
+            ("Pics/a.pdf", ""),
+        ]);
+        let b = PathBuf::from("CPU/b.md");
+        // a.md has [b](b.md#h) and [[b\|tbl]]; root.md has [b](CPU/b.md#top) and [[CPU/b]].
+        assert_eq!(v.backlinks(&b).len(), 4);
+
+        // Moving a single note to another folder updates relative note and file links inside it.
+        let move_a = |p: &Path| if p == Path::new("CPU/a.md") { "a.md".into() } else { p.to_path_buf() };
+        let note_edits = v.relink_notes(&move_a);
+        let a_notes = &note_edits.iter().find(|(p, _)| p == Path::new("CPU/a.md")).unwrap().1;
+        assert!(a_notes.contains("[b](CPU/b.md#h)"), "{a_notes}");
+        assert!(note_edits.iter().find(|(p, _)| p == Path::new("root.md")).unwrap().1.contains("[a](a.md)"));
+        let file_edits = v.relink_files(&move_a);
+        let a_files = &file_edits.iter().find(|(p, _)| p == Path::new("CPU/a.md")).unwrap().1;
+        assert!(a_files.contains("[p](Pics/old.png)"), "{a_files}");
+        assert!(a_files.contains("[d](Pics/a.pdf#page=2)"), "{a_files}");
+        // root.md did not move and Pics/old.png did not move.
+        assert!(!file_edits.iter().any(|(p, _)| p == Path::new("root.md")));
+
+        // Renaming a note inside the same folder updates links to it, not its own file links.
+        let rename_a = |p: &Path| if p == Path::new("CPU/a.md") { "CPU/a2.md".into() } else { p.to_path_buf() };
+        assert!(v.relink_files(&rename_a).is_empty());
+        assert_eq!(v.relink_notes(&rename_a).len(), 1);
+
+        // Moving a folder keeps internal relative links intact and updates external links.
+        let move_dir = |p: &Path| p.strip_prefix("CPU").map_or(p.to_path_buf(), |r| Path::new("Arch").join(r));
+        let dir_notes = v.relink_notes(&move_dir);
+        assert!(!dir_notes.iter().any(|(p, _)| p == Path::new("CPU/a.md")), "{dir_notes:?}");
+        let root_after = &dir_notes.iter().find(|(p, _)| p == Path::new("root.md")).unwrap().1;
+        assert_eq!(root_after, "[a](Arch/a.md) [b](Arch/b.md#top) [[Arch/b]] ![img](Pics/old.png)");
+        assert!(v.relink_files(&move_dir).is_empty());
+
+        // Renaming target note updates escaped wikilinks in tables and Markdown links.
+        let rename_b = |p: &Path| if p == Path::new("CPU/b.md") { "CPU/c.md".into() } else { p.to_path_buf() };
+        let b_edits = v.relink_notes(&rename_b);
+        let a_after = &b_edits.iter().find(|(p, _)| p == Path::new("CPU/a.md")).unwrap().1;
+        assert!(a_after.contains("[b](c.md#h)") && a_after.contains("[[c\\|tbl]]"), "{a_after}");
     }
 
     #[test]

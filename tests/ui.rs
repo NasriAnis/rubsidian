@@ -308,6 +308,36 @@ fn wrapped_table_cells_are_clickable() {
     assert!(at > text.find("word").unwrap() + 100 && at < text.find("| x").unwrap(), "{text}");
 }
 
+#[test]
+fn tables_show_alignment_and_images() {
+    let mut ui = Ui::new(false, true);
+    image::RgbaImage::from_pixel(160, 80, image::Rgba([90, 140, 200, 255])).save(ui.dir.path().join("pic.png")).unwrap();
+    image::RgbaImage::from_pixel(100, 60, image::Rgba([210, 120, 70, 255])).save(ui.dir.path().join("other.png")).unwrap();
+    let body = concat!(
+        "| Left | Centered | Right |\n",
+        "| :--- | :---: | ---: |\n",
+        "| ![[pic.png\\|120]] | hi ![alt\\|90](other.png) | 123 |\n",
+        "| alpha | middle line | 456789 |\n",
+        "\nend\n",
+    );
+    fs::write(ui.dir.path().join("Aligned.md"), body).unwrap();
+    ui.wait(2100);
+    ui.run(note("Aligned.md"));
+    ui.keys("ctrl-end");
+    ui.shot("dark-table-align-img");
+    ui.run(Cmd::ToggleTheme);
+    ui.shot("light-table-align-img");
+    ui.run(Cmd::ToggleTheme);
+    // Clicking inside the right-aligned cell lands right in that cell and keeps the table valid.
+    ui.click(650., 312., MouseButton::Left);
+    ui.type_text("0");
+    ui.shot("dark-table-align-edit");
+    ui.wait(600);
+    let text = ui.read("Aligned.md");
+    assert!(text.contains("| 4560789 |"), "{text}");
+    assert!(text.contains("| :--- | :---: | ---: |"), "{text}");
+}
+
 const REP: &str = "## REP prefixes
 
 | Prefix            | Full name                       | Repeats while...           |
@@ -1500,4 +1530,120 @@ fn renders_given_notes() {
             ui.run(Cmd::ToggleReading);
         }
     }
+}
+
+/// Answers requests for these files, like the releases on GitHub.
+#[cfg(unix)]
+fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let lines: Vec<_> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            let path = lines[0].split(' ').nth(1).unwrap_or("");
+            let (status, body) = match files.iter().find(|(name, _)| *name == path) {
+                Some((_, body)) => ("200 OK", body.as_slice()),
+                None => ("404 Not Found", &b""[..]),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body)).ok();
+        }
+    });
+    address
+}
+
+#[cfg(unix)]
+#[test]
+fn updates_only_when_told_to() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use rubsidian::update::{Place, Updater, Version};
+    use std::process::Command;
+
+    // An installed program, and a release that replaces it.
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join(".local/bin/rubsidian");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(&installed, "old").unwrap();
+    let new = dir.path().join("rubsidian-new");
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("rubsidian"), "#!/bin/sh\necho rubsidian 99.1.0\n").unwrap();
+    fs::write(new.join("install-linux.sh"), "cp rubsidian \"$HOME/.local/bin/rubsidian\"").unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(new.join("rubsidian")).status().unwrap().success());
+    let file = dir.path().join("new.tar.gz");
+    assert!(Command::new("tar").arg("czf").arg(&file).arg("-C").arg(dir.path()).arg("rubsidian-new").status().unwrap().success());
+    let file = fs::read(file).unwrap();
+    let hash = |bytes: &[u8]| -> String {
+        ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let release = |hash: String| {
+        let list = format!("version 99.1.0\n{hash}  new.tar.gz\n");
+        serve(vec![
+            ("/latest/download/update.txt.sig", pair.sign(list.as_bytes()).as_ref().to_vec()),
+            ("/latest/download/update.txt", list.into_bytes()),
+            ("/download/v99.1.0/new.tar.gz", file.clone()),
+        ])
+    };
+    let updater = |releases: String, place: Place| Updater {
+        releases,
+        key: pair.public_key().as_ref().to_vec(),
+        file: "new.tar.gz".into(),
+        place,
+        version: Version::this(),
+        dir: dir.path().join("update"),
+    };
+    let start = |ui: &mut Ui, updater: Updater| {
+        let workspace = ui.workspace.clone();
+        ui.cx.update(|cx| workspace.update(cx, |w, cx| w.updates_from(Some(updater), cx)));
+    };
+    let offered = |ui: &mut Ui| {
+        let workspace = ui.workspace.clone();
+        ui.cx.update(|cx| workspace.read(cx).offered().map(|version| version.to_string()))
+    };
+    let script = Place::Script(installed.clone());
+
+    let mut ui = Ui::new(false, true);
+    ui.run(note("Welcome.md"));
+    start(&mut ui, updater(release(hash(&file)), script.clone()));
+    assert_eq!(offered(&mut ui), None);
+    ui.wait(11_000);
+    assert_eq!(offered(&mut ui).as_deref(), Some("99.1.0"));
+    ui.shot("dark-update");
+    // Turned down: nothing changes, and it is not brought up again by itself, but it is when asked.
+    ui.run(Cmd::UpdateLater);
+    ui.wait(2 * 60 * 60 * 1000);
+    assert_eq!((offered(&mut ui), fs::read_to_string(&installed).unwrap().as_str()), (None, "old"));
+    ui.run(Cmd::CheckForUpdates);
+    assert_eq!(offered(&mut ui).as_deref(), Some("99.1.0"));
+    // What was just typed is in the file before the program is replaced.
+    ui.run(Cmd::CreateNamed("Typed".into()));
+    ui.type_text("hello");
+    ui.run(Cmd::Update);
+    ui.wait(1000);
+    assert!(fs::read_to_string(&installed).unwrap().contains("99.1.0"));
+    assert_eq!(ui.read("Typed.md"), "hello");
+
+    // A file that is not the signed one is refused.
+    fs::write(&installed, "old").unwrap();
+    let mut ui = Ui::new(true, true);
+    start(&mut ui, updater(release(hash(b"other")), script.clone()));
+    ui.run(Cmd::CheckForUpdates);
+    ui.shot("light-update");
+    ui.run(Cmd::Update);
+    ui.wait(1000);
+    ui.shot("light-update-failed");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), "old");
+
+    // Switched off, it is quiet; so is a copy that a package manager looks after.
+    for (updates, place) in [(false, script), (true, Place::Foreign)] {
+        let mut ui = Ui::sized(Settings { updates, ..Default::default() }, true, 1280.);
+        start(&mut ui, updater(release(hash(&file)), place));
+        ui.wait(11_000);
+        assert_eq!(offered(&mut ui), None);
+        ui.run(Cmd::CheckForUpdates);
+        assert_eq!(offered(&mut ui).as_deref(), Some("99.1.0"));
+    }
+    ui.run(Cmd::Settings);
+    ui.shot("light-settings-general");
 }

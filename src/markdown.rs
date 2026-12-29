@@ -85,12 +85,23 @@ pub struct Link {
     pub revealed: bool,
 }
 
+/// Horizontal alignment of a table column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
 /// An embedded image file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picture {
     pub target: String,
     /// Width, and maybe height, when the link sets them: `|300` or `|300x200`.
     pub size: Option<(f32, Option<f32>)>,
+    /// Column showing this picture when it sits inside a table cell.
+    pub column: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -143,6 +154,21 @@ fn fence(line: &str) -> Option<(char, usize)> {
 
 fn is_table_rule(line: &str) -> bool {
     line.contains('-') && line.contains('|') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// Column alignments read from a table's separator row.
+pub fn alignments(rule: &str) -> Vec<Align> {
+    slots(rule)
+        .into_iter()
+        .map(|slot| {
+            let cell = rule[slot].trim();
+            match (cell.starts_with(':'), cell.len() > 1 && cell.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            }
+        })
+        .collect()
 }
 
 /// Source ranges between the pipes of a table row, one per cell, padding included.
@@ -387,6 +413,10 @@ fn bracket(s: &str) -> Option<Embed> {
         let len = inner.find("]]").filter(|len| *len > 0)?;
         let mut parts = inner[..len].split('|');
         let target = parts.next()?.split('#').next()?.trim();
+        let target = target.strip_suffix('\\').unwrap_or(target);
+        if target.is_empty() {
+            return None;
+        }
         return Some(Embed {
             len: len + 4,
             label: 2..2 + len,
@@ -485,9 +515,11 @@ pub fn parse(
                 line_kind = Kind::TableRule;
             } else {
                 line_kind = Kind::TableRow { header: row == 0 };
+                b.show_pictures = true;
                 let slots = slots(src);
                 let caret = selection.as_ref().filter(|s| s.is_empty()).map(|s| s.start);
                 for column in 0..*columns {
+                    b.current_column = Some(column);
                     let mut cell = slots.get(column).map_or(end..end, |slot| trim_cell(src, slot));
                     // Show the spaces being typed at the end of a cell.
                     if let (Some(slot), Some(caret)) = (slots.get(column), caret)
@@ -502,6 +534,7 @@ pub fn parse(
                     // Keeps neighbouring cells from being shaped as one word.
                     b.insert(" ", cell.end, 0);
                 }
+                b.current_column = None;
             }
         }
         Block::Normal | Block::Quote { .. } => {
@@ -593,6 +626,8 @@ struct Builder<'a> {
     pictures: Vec<Picture>,
     /// Images can be shown; otherwise they are links.
     show_pictures: bool,
+    /// Table column currently being parsed.
+    current_column: Option<usize>,
     display: Option<Rc<Formula>>,
     /// Show formulas as their LaTeX, where nothing can draw them.
     raw_math: bool,
@@ -611,6 +646,7 @@ impl<'a> Builder<'a> {
             cells: vec![],
             pictures: vec![],
             show_pictures: false,
+            current_column: None,
             display: None,
             raw_math: false,
         }
@@ -727,7 +763,11 @@ impl<'a> Builder<'a> {
                         if self.touched(&token) {
                             self.emit(token.clone(), flags | SYNTAX);
                         }
-                        self.pictures.push(Picture { target: found.target, size: found.size });
+                        self.pictures.push(Picture {
+                            target: found.target,
+                            size: found.size,
+                            column: self.current_column,
+                        });
                     } else {
                         let label = at + found.label.start..at + found.label.end;
                         let web = found.target.contains("://");
@@ -1023,6 +1063,27 @@ mod tests {
         assert_eq!(trim_cell("|    |", &(1..5)), 2..2);
         assert_eq!(trim_cell("||", &(1..1)), 1..1);
         assert_eq!(contexts("|\n|-")[0].block, Block::Normal);
+    }
+
+    #[test]
+    fn table_alignment_and_cell_images() {
+        assert_eq!(
+            alignments("| --- | :--- | :---: | ---: | : |"),
+            [Align::Left, Align::Left, Align::Center, Align::Right, Align::Left]
+        );
+        let text = "| Img | Both | Right |\n| :--- | :---: | ---: |\n| ![[pic.png\\|120]] | hi ![alt\\|80x60](sub/a.png) | 42 |";
+        let ctx = contexts(text);
+        let line_src = text.lines().nth(2).unwrap();
+        let line = parse(line_src, 2, &ctx[2], None, false, &|_| true);
+        assert_eq!(line.pictures.len(), 2);
+        assert_eq!(line.pictures[0].target, "pic.png");
+        assert_eq!(line.pictures[0].size, Some((120., None)));
+        assert_eq!(line.pictures[0].column, Some(0));
+        assert_eq!(line.pictures[1].target, "sub/a.png");
+        assert_eq!(line.pictures[1].size, Some((80., Some(60.))));
+        assert_eq!(line.pictures[1].column, Some(1));
+        assert_eq!(&line.text[line.cells[0].clone()], "");
+        assert_eq!(&line.text[line.cells[2].clone()], "42");
     }
 
     #[test]

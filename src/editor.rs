@@ -182,6 +182,8 @@ struct Visual {
     text: ShapedLine,
     /// Left edge; only table cells are indented.
     x: Pixels,
+    /// Table column this visual line belongs to.
+    column: Option<usize>,
     /// Its text continues on the next one.
     wraps: bool,
     top: Pixels,
@@ -213,6 +215,9 @@ struct Piece {
     range: Range<usize>,
     x: Pixels,
     wrap: Option<Pixels>,
+    column: Option<usize>,
+    /// Inner width and horizontal alignment for table cells.
+    align: Option<(Pixels, markdown::Align)>,
 }
 
 /// Space between a cell's border and its text.
@@ -268,7 +273,21 @@ impl Row {
                 let (text, tail) = tail.split_at(range.len());
                 (rest, at) = (tail, range.end);
                 let wraps = i + 1 < lines.len();
-                visuals.push(Visual { range: range.clone(), text, x: piece.x, wraps, top, shift });
+                let line_width = layout.x_for_index(range.end) - layout.x_for_index(range.start);
+                let shift_x = match piece.align {
+                    Some((inner, markdown::Align::Center)) => ((inner - line_width) / 2.).max(px(0.)),
+                    Some((inner, markdown::Align::Right)) => (inner - line_width).max(px(0.)),
+                    _ => px(0.),
+                };
+                visuals.push(Visual {
+                    range: range.clone(),
+                    text,
+                    x: piece.x + shift_x,
+                    column: piece.column,
+                    wraps,
+                    top,
+                    shift,
+                });
                 top += line_height + shift + below;
             }
             height = height.max(top);
@@ -319,17 +338,43 @@ impl Row {
         point(visual.x + x, visual.top + visual.shift)
     }
 
+    /// Table column containing `x`, if this is a table row.
+    fn column_at(&self, x: Pixels) -> Option<usize> {
+        if self.columns.is_empty() {
+            return None;
+        }
+        let mut left = px(0.);
+        for (i, width) in self.columns.iter().enumerate() {
+            left += *width;
+            if x < left {
+                return Some(i);
+            }
+        }
+        Some(self.columns.len() - 1)
+    }
+
     /// The visual lines at a horizontal position: all of them, or those of one table cell.
     fn visuals_at(&self, x: Pixels) -> Range<usize> {
-        let last = self.visuals.iter().rposition(|v| v.x <= x.max(px(0.)) + CELL_PAD).unwrap_or(0);
-        let first = self.visuals.iter().position(|v| v.x == self.visuals[last].x).unwrap_or(0);
-        first..last + 1
+        if let Some(col) = self.column_at(x) {
+            let first = self.visuals.iter().position(|v| v.column == Some(col)).unwrap_or(0);
+            let last = self.visuals.iter().rposition(|v| v.column == Some(col)).unwrap_or(first);
+            return first..last + 1;
+        }
+        0..self.visuals.len()
     }
 
     /// Source offset nearest to a position relative to the row's text origin.
     fn hit(&self, at: Point<Pixels>) -> usize {
-        let below = |v: &Visual| v.top <= at.y.max(px(0.)) && v.x <= at.x.max(px(0.)) + CELL_PAD;
-        let visual = self.visuals.iter().rposition(below).unwrap_or(0);
+        let y = at.y.max(px(0.));
+        let visual = match self.column_at(at.x) {
+            Some(col) => self
+                .visuals
+                .iter()
+                .rposition(|v| v.column == Some(col) && v.top <= y)
+                .or_else(|| self.visuals.iter().position(|v| v.column == Some(col)))
+                .unwrap_or(0),
+            None => self.visuals.iter().rposition(|v| v.top <= y).unwrap_or(0),
+        };
         self.hit_visual(visual, at.x)
     }
 
@@ -1261,6 +1306,7 @@ impl Editor {
         self.tops.clear();
         let old_tables = std::mem::take(&mut self.tables);
         let mut columns: Rc<Vec<Pixels>> = Default::default();
+        let mut aligns: Rc<Vec<markdown::Align>> = Default::default();
         for index in 0..lines {
             let start = self.starts[index];
             let src = &self.text[start..self.line_end(index)];
@@ -1277,9 +1323,13 @@ impl Editor {
             let position = (index - ctx.group.start, ctx.group.end - index);
             if index == ctx.group.start {
                 columns = Default::default();
+                aligns = Default::default();
                 if let Block::Table { columns: count } = ctx.block
                     && !active
                 {
+                    if ctx.group.start + 1 < lines {
+                        aligns = Rc::new(markdown::alignments(self.line_text(ctx.group.start + 1)));
+                    }
                     let mut hasher = DefaultHasher::new();
                     (count, &self.text[start..self.line_end(ctx.group.end - 1)]).hash(&mut hasher);
                     let shown = touches.then(|| selected.clone());
@@ -1299,6 +1349,9 @@ impl Editor {
             for column in columns.iter() {
                 f32::from(*column).to_bits().hash(&mut hasher);
             }
+            for align in aligns.iter() {
+                align.hash(&mut hasher);
+            }
             let key = hasher.finish();
             let row = self.cache.get(&key).or_else(|| old.get(&key)).cloned().unwrap_or_else(|| {
                 let exists = |name: &str| self.links.as_ref().is_none_or(|l| (l.exists)(name));
@@ -1308,7 +1361,7 @@ impl Editor {
                     // Without a picture to show, show what it should have been.
                     line = markdown::parse(src, index, ctx, Some(0..src.len()), active, &exists);
                 }
-                Rc::new(self.shape(line, index, ctx, width, columns.clone(), theme, window))
+                Rc::new(self.shape(line, index, ctx, width, columns.clone(), &aligns, theme, window))
             });
             self.cache.insert(key, row.clone());
             self.tops.push(y);
@@ -1354,6 +1407,14 @@ impl Editor {
                     at += word.len();
                 }
             }
+            for picture in &line.pictures {
+                let Some(column) = picture.column.filter(|c| *c < count) else { continue };
+                let Some(path) = self.image_path(&picture.target) else { continue };
+                let Some((w, _)) = image_size(&path) else { continue };
+                let want = picture.size.map_or(w, |(w, _)| w);
+                natural[column] = natural[column].max(px(want));
+                least[column] = least[column].max(px(want.min(64.)));
+            }
         }
         let room = width - CELL_PAD * (2 * count) as f32 - px(count as f32);
         let mut widths = share_width(&natural, &least, room);
@@ -1370,6 +1431,7 @@ impl Editor {
         ctx: &LineContext,
         width: Pixels,
         columns: Rc<Vec<Pixels>>,
+        aligns: &[markdown::Align],
         theme: &Theme,
         window: &mut Window,
     ) -> Row {
@@ -1427,16 +1489,24 @@ impl Editor {
         let mut pieces = Vec::new();
         if let Kind::TableRow { .. } = line.kind {
             let mut left = px(0.);
-            for (range, column) in line.cells.iter().zip(columns.iter()) {
+            for (i, (range, column)) in line.cells.iter().zip(columns.iter()).enumerate() {
+                let inner = (*column - CELL_PAD * 2.).max(px(0.));
+                let align = aligns.get(i).copied().unwrap_or_default();
                 // The spare pixel keeps rounding from wrapping text that just fits.
-                let wrap = Some(*column - CELL_PAD * 2. + px(1.));
-                pieces.push(Piece { range: range.clone(), x: left + CELL_PAD, wrap });
+                let wrap = Some(inner + px(1.));
+                pieces.push(Piece {
+                    range: range.clone(),
+                    x: left + CELL_PAD,
+                    wrap,
+                    column: Some(i),
+                    align: Some((inner, align)),
+                });
                 left += *column;
             }
         }
         if pieces.is_empty() {
             let wrap = (width - x - px(if line.kind == Kind::Code { 16. } else { 0. })).max(px(40.));
-            pieces.push(Piece { range: 0..line.text.len(), x: px(0.), wrap: Some(wrap) });
+            pieces.push(Piece { range: 0..line.text.len(), x: px(0.), wrap: Some(wrap), column: None, align: None });
         }
         let mut row = Row::new(line, font_size, line_height, &runs, &pieces, window);
         row.columns = columns;
@@ -1455,30 +1525,102 @@ impl Editor {
             }
         }
         if !row.line.pictures.is_empty() {
-            // Side by side under the text, wrapping like words.
-            let gap = px(8.);
-            let room = (width - x).max(px(40.));
-            let mut at = point(x, if row.line.text.trim().is_empty() { above } else { row.height - below });
-            let mut tallest = px(0.);
-            for picture in &row.line.pictures {
-                let Some(path) = self.image_path(&picture.target) else { continue };
-                let Some((w, h)) = image_size(&path) else { continue };
-                let shown = match picture.size {
-                    Some((w, Some(h))) => size(px(w), px(h)),
-                    Some((want, None)) => size(px(want), px(want * h / w)),
-                    None => size(px(w), px(h)),
-                };
-                let shown = shown.map(|side| side * (room / shown.width).min(1.));
-                if at.x > x && at.x + shown.width > x + room {
-                    at = point(x, at.y + tallest + gap);
-                    tallest = px(0.);
+            if matches!(row.line.kind, Kind::TableRow { .. }) {
+                let gap = px(6.);
+                let mut row_bottom = row.height;
+                for col in 0..row.columns.len() {
+                    let pics: Vec<_> = row.line.pictures.iter().filter(|p| p.column == Some(col)).collect();
+                    if pics.is_empty() {
+                        continue;
+                    }
+                    let col_left = row.columns[..col].iter().fold(px(0.), |a, b| a + *b) + CELL_PAD;
+                    let inner = (row.columns[col] - CELL_PAD * 2.).max(px(1.));
+                    let align = aligns.get(col).copied().unwrap_or_default();
+                    let empty = row.line.cells.get(col).is_none_or(Range::is_empty);
+                    let mut y = if empty {
+                        above
+                    } else {
+                        let text_bottom = row
+                            .visuals
+                            .iter()
+                            .filter(|v| v.column == Some(col))
+                            .map(|v| v.top + row.line_height + v.shift)
+                            .fold(px(0.), Pixels::max);
+                        above + text_bottom + gap
+                    };
+                    let mut line_items: Vec<(PathBuf, Size<Pixels>)> = Vec::new();
+                    let mut line_w = px(0.);
+                    let mut tallest = px(0.);
+                    let flush = |items: &mut Vec<(PathBuf, Size<Pixels>)>, line_w: Pixels, y: Pixels, out: &mut Vec<(PathBuf, Bounds<Pixels>)>| {
+                        let shift_x = match align {
+                            markdown::Align::Center => ((inner - line_w) / 2.).max(px(0.)),
+                            markdown::Align::Right => (inner - line_w).max(px(0.)),
+                            markdown::Align::Left => px(0.),
+                        };
+                        let mut x = col_left + shift_x;
+                        for (path, shown) in items.drain(..) {
+                            out.push((path, Bounds::new(point(x, y), shown)));
+                            x += shown.width + gap;
+                        }
+                    };
+                    let mut placed = false;
+                    for picture in pics {
+                        let Some(path) = self.image_path(&picture.target) else { continue };
+                        let Some((w, h)) = image_size(&path) else { continue };
+                        let shown = match picture.size {
+                            Some((w, Some(h))) => size(px(w), px(h)),
+                            Some((want, None)) => size(px(want), px(want * h / w)),
+                            None => size(px(w), px(h)),
+                        };
+                        let shown = shown.map(|side| side * (inner / shown.width).min(1.));
+                        let next_w = if line_items.is_empty() { shown.width } else { line_w + gap + shown.width };
+                        if !line_items.is_empty() && next_w > inner {
+                            flush(&mut line_items, line_w, y, &mut row.images);
+                            y += tallest + gap;
+                            line_w = shown.width;
+                            tallest = shown.height;
+                        } else {
+                            line_w = next_w;
+                            tallest = tallest.max(shown.height);
+                        }
+                        line_items.push((path, shown));
+                        placed = true;
+                    }
+                    if !line_items.is_empty() {
+                        flush(&mut line_items, line_w, y, &mut row.images);
+                        y += tallest;
+                    }
+                    if placed {
+                        row_bottom = row_bottom.max(y + below);
+                    }
                 }
-                row.images.push((path, Bounds::new(at + point(px(0.), gap), shown)));
-                at.x += shown.width + gap;
-                tallest = tallest.max(shown.height);
-            }
-            if !row.images.is_empty() {
-                row.height = at.y + tallest + gap * 2. + below;
+                row.height = row_bottom;
+            } else {
+                // Side by side under the text, wrapping like words.
+                let gap = px(8.);
+                let room = (width - x).max(px(40.));
+                let mut at = point(x, if row.line.text.trim().is_empty() { above } else { row.height - below });
+                let mut tallest = px(0.);
+                for picture in &row.line.pictures {
+                    let Some(path) = self.image_path(&picture.target) else { continue };
+                    let Some((w, h)) = image_size(&path) else { continue };
+                    let shown = match picture.size {
+                        Some((w, Some(h))) => size(px(w), px(h)),
+                        Some((want, None)) => size(px(want), px(want * h / w)),
+                        None => size(px(w), px(h)),
+                    };
+                    let shown = shown.map(|side| side * (room / shown.width).min(1.));
+                    if at.x > x && at.x + shown.width > x + room {
+                        at = point(x, at.y + tallest + gap);
+                        tallest = px(0.);
+                    }
+                    row.images.push((path, Bounds::new(at + point(px(0.), gap), shown)));
+                    at.x += shown.width + gap;
+                    tallest = tallest.max(shown.height);
+                }
+                if !row.images.is_empty() {
+                    row.height = at.y + tallest + gap * 2. + below;
+                }
             }
         }
         row
@@ -1510,7 +1652,14 @@ impl Editor {
             line = markdown::plain("");
             line.text = shown;
         }
-        self.rows = vec![Rc::new(Row::new(line, font_size, line_height, &[run], &[Piece { range: 0..shown_len, x: px(0.), wrap: None }], window))];
+        self.rows = vec![Rc::new(Row::new(
+            line,
+            font_size,
+            line_height,
+            &[run],
+            &[Piece { range: 0..shown_len, x: px(0.), wrap: None, column: None, align: None }],
+            window,
+        ))];
         self.tops = vec![px(0.)];
         line_height
     }

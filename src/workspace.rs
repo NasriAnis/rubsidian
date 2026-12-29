@@ -6,6 +6,7 @@ use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, Lef
 use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
 use crate::pdf::{self, PdfView};
+use crate::update::{Next, Progress, Release, Updater, Version};
 use crate::vault::{self, Mention, Note, Vault, is_note, is_pdf, is_picture, is_shown, label, stem};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
@@ -14,6 +15,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -64,6 +66,13 @@ pub enum Cmd {
     Settings,
     /// Gives an entry of `OPTIONS` a value.
     Set(usize, usize),
+    CheckForUpdates,
+    /// Installs the new version on offer.
+    Update,
+    /// Turns it down for now, or stops fetching it.
+    UpdateLater,
+    /// Opens the web page of the new version.
+    UpdatePage,
     /// Close whatever is in front.
     Dismiss,
     /// Something for the open note's editor to do.
@@ -118,6 +127,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("Switch to another vault", Cmd::SwitchVault),
     ("Open a folder as a vault", Cmd::OpenVault),
     ("Open settings", Cmd::Settings),
+    ("Check for a new version", Cmd::CheckForUpdates),
     ("Insert a table", Cmd::Editor(Op::InsertTable)),
 ];
 
@@ -216,6 +226,26 @@ enum DraggedEdge {
     Middle,
 }
 
+/// The card about a new version.
+struct Offer {
+    release: Release,
+    stage: Stage,
+}
+
+enum Stage {
+    Asking,
+    Fetching(Arc<Progress>),
+    Installing,
+    Failed(String),
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// Milliseconds since 1970.
+fn clock() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_millis() as u64)
+}
+
 /// How narrow a side of a split may get before the sidebars give way.
 const NARROWEST: f32 = 280.;
 
@@ -268,6 +298,12 @@ pub struct Workspace {
     toast: Option<SharedString>,
     toast_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
+    updater: Option<Arc<Updater>>,
+    offer: Option<Offer>,
+    /// Looks for new versions now and then.
+    update_watch: Option<Task<()>>,
+    /// The check or installation going on.
+    update_task: Option<Task<()>>,
     /// What `remember` stored last.
     remembered: Option<(Settings, Option<Session>)>,
     _watch: Task<()>,
@@ -388,6 +424,10 @@ impl Workspace {
             toast: None,
             toast_task: None,
             save_task: None,
+            updater: None,
+            offer: None,
+            update_watch: None,
+            update_task: None,
             remembered: None,
             _watch: watch,
             _subscriptions: subscriptions,
@@ -418,8 +458,7 @@ impl Workspace {
             return;
         }
         if let Some(session) = &now.1 {
-            let used = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_millis() as u64);
-            self.settings.save_session(&Session { used, ..session.clone() });
+            self.settings.save_session(&Session { used: clock(), ..session.clone() });
         }
         self.settings.save();
         self.remembered = Some(now);
@@ -598,6 +637,241 @@ impl Workspace {
             .ok();
         }));
         cx.notify();
+    }
+
+    // ---- new versions -----------------------------------------------------
+
+    /// Starts looking for new versions, soon and then every day.
+    pub fn updates_from(&mut self, updater: Option<Updater>, cx: &mut Context<Self>) {
+        self.updater = updater.map(Arc::new);
+        if !self.updater.as_ref().is_some_and(|updater| updater.automatic()) {
+            return;
+        }
+        self.update_watch = Some(cx.spawn(async move |this, cx| {
+            // Not while everything else is starting.
+            let mut wait = Duration::from_secs(10);
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = Duration::from_secs(60 * 60);
+                let checked = this.update(cx, |this, cx| {
+                    // The clock may have been set back.
+                    let due = clock().checked_sub(this.settings.update_checked).is_none_or(|passed| passed >= DAY);
+                    if this.settings.updates && due && this.offer.is_none() {
+                        this.check_for_updates(false, cx);
+                    }
+                });
+                if checked.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// `asked` by the user, who then hears about it whatever comes out.
+    fn check_for_updates(&mut self, asked: bool, cx: &mut Context<Self>) {
+        let Some(updater) = self.updater.clone() else {
+            return self.say("This copy of Rubsidian does not look for new versions", cx);
+        };
+        if matches!(&self.offer, Some(Offer { stage: Stage::Fetching(_) | Stage::Installing, .. })) {
+            return;
+        }
+        if asked {
+            self.say("Looking for a new version…", cx);
+        }
+        let check = cx.background_executor().spawn(async move { updater.check() });
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let found = check.await;
+            this.update(cx, |this, cx| {
+                if found.is_ok() {
+                    this.settings.update_checked = clock();
+                }
+                match found {
+                    Ok(Some(release)) => {
+                        let version = release.version.to_string();
+                        let later = this.settings.update_later.as_ref();
+                        if asked || !later.is_some_and(|(turned_down, until)| *turned_down == version && clock() < *until) {
+                            this.toast = None;
+                            this.offer = Some(Offer { release, stage: Stage::Asking });
+                        }
+                    }
+                    Ok(None) if asked => {
+                        this.say(format!("You have the newest version, {}", env!("CARGO_PKG_VERSION")), cx)
+                    }
+                    Err(error) if asked => this.say(format!("Could not look for a new version: {error:#}"), cx),
+                    // Tried again in an hour.
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Fetches the version on offer, puts it in the place of this one and starts it.
+    fn update_now(&mut self, cx: &mut Context<Self>) {
+        let (Some(updater), Some(offer)) = (self.updater.clone(), &mut self.offer) else { return };
+        if !updater.installs() || matches!(offer.stage, Stage::Fetching(_) | Stage::Installing) {
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        offer.stage = Stage::Fetching(progress.clone());
+        let release = offer.release.clone();
+        let fetch = cx.background_executor().spawn({
+            let (updater, release) = (updater.clone(), release.clone());
+            async move { updater.download(&release, &progress) }
+        });
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            // Shows how far it is.
+            let shown = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    while this.update(cx, |_, cx| cx.notify()).is_ok() {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                    }
+                }
+            });
+            let result = async {
+                let file = fetch.await?;
+                drop(shown);
+                this.update(cx, |this, cx| {
+                    this.save_all(cx);
+                    anyhow::ensure!(!this.tabs.iter().any(|t| t.dirty), "a note could not be saved");
+                    if let Some(offer) = &mut this.offer {
+                        offer.stage = Stage::Installing;
+                    }
+                    cx.notify();
+                    Ok(())
+                })??;
+                cx.background_executor().spawn(async move { updater.install(&release, &file) }).await
+            };
+            let result = result.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(next) => {
+                        // Typing may have gone on meanwhile.
+                        this.save_all(cx);
+                        this.remember(cx);
+                        match next {
+                            Next::Restart(program) => {
+                                cx.set_restart_path(program);
+                                cx.set_restart_arguments(this.settings.vault.iter().map(|v| v.into()).collect());
+                                cx.restart();
+                            }
+                            Next::Quit => cx.quit(),
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(offer) = &mut this.offer {
+                            offer.stage = Stage::Failed(format!("{error:#}"));
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// The new version that is on offer.
+    pub fn offered(&self) -> Option<Version> {
+        self.offer.as_ref().map(|offer| offer.release.version)
+    }
+
+    fn render_offer(&self, offer: &Offer, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let installs = self.updater.as_ref().is_some_and(|updater| updater.installs());
+        let version = offer.release.version;
+        let button = |label: &'static str, main: bool, cmd: Cmd| {
+            div()
+                .id(label)
+                .h(px(30.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .text_size(px(13.))
+                .map(|d| match main {
+                    true => d.bg(theme.accent).text_color(theme.on_accent).hover(|d| d.opacity(0.9)),
+                    false => d.border_1().border_color(theme.border).hover(|d| d.bg(theme.hover)),
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
+        };
+        let (title, text) = match &offer.stage {
+            Stage::Asking if installs => (
+                format!("Rubsidian {version} is available"),
+                format!("You have {}. Your notes are saved first, and open again after the restart.", env!("CARGO_PKG_VERSION")),
+            ),
+            Stage::Asking => (
+                format!("Rubsidian {version} is available"),
+                format!("You have {}. This copy cannot update itself, but you can download the new one.", env!("CARGO_PKG_VERSION")),
+            ),
+            Stage::Fetching(progress) => {
+                let megabytes = |bytes: u64| bytes as f64 / 1e6;
+                let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
+                let of = if total > 0 { format!(" of {:.1}", megabytes(total)) } else { String::new() };
+                (format!("Fetching Rubsidian {version}"), format!("{:.1}{of} MB", megabytes(done)))
+            }
+            Stage::Installing => (format!("Installing Rubsidian {version}"), "It restarts in a moment.".into()),
+            Stage::Failed(error) => (format!("Rubsidian {version} was not installed"), format!("You still have {}. The reason: {error}.", env!("CARGO_PKG_VERSION"))),
+        };
+        let buttons = div().pt_3().flex().justify_end().gap_2();
+        div()
+            .id("offer")
+            .occlude()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(40.))
+            .w(px(380.))
+            .p_4()
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.raised)
+            .shadow(vec![popup_shadow(theme)])
+            // Leaves the caret in the note.
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(icon("download", 16., theme.accent))
+                    .child(div().flex_1().min_w_0().child(title)),
+            )
+            .child(div().pt_1().text_size(px(13.)).text_color(theme.muted).child(text))
+            .map(|d| match &offer.stage {
+                Stage::Asking => d.child(
+                    buttons
+                        .child(button("Not now", false, Cmd::UpdateLater))
+                        .when(installs, |d| {
+                            d.child(button("What's new", false, Cmd::UpdatePage))
+                                .child(button("Update and restart", true, Cmd::Update))
+                        })
+                        .when(!installs, |d| d.child(button("Download page", true, Cmd::UpdatePage))),
+                ),
+                Stage::Fetching(progress) => {
+                    let total = progress.total.load(Relaxed).max(1) as f32;
+                    let part = (progress.done.load(Relaxed) as f32 / total).min(1.);
+                    d.child(
+                        div().mt_3().h(px(4.)).rounded_full().bg(theme.active).child(
+                            div().h_full().w(relative(part)).rounded_full().bg(theme.accent),
+                        ),
+                    )
+                    .child(buttons.child(button("Stop", false, Cmd::UpdateLater)))
+                }
+                Stage::Installing => d,
+                Stage::Failed(_) => d.child(
+                    buttons
+                        .child(button("Not now", false, Cmd::UpdateLater))
+                        .child(button("Try again", false, Cmd::Update))
+                        .child(button("Download page", true, Cmd::UpdatePage)),
+                ),
+            })
     }
 
     // ---- tabs and files ---------------------------------------------------
@@ -1288,11 +1562,9 @@ impl Workspace {
         // Work out link edits against the old layout, then move, then write them.
         let mut scratch = (*self.vault()).clone();
         let mut edits: HashMap<PathBuf, String> = HashMap::new();
-        for note in self.vault().notes.keys().filter(|p| p.starts_with(from)) {
-            for (path, text) in scratch.relink(note, &moved(note)) {
-                scratch.notes.get_mut(&path).unwrap().text = text.as_str().into();
-                edits.insert(path, text);
-            }
+        for (path, text) in scratch.relink_notes(&moved) {
+            scratch.notes.get_mut(&path).unwrap().text = text.as_str().into();
+            edits.insert(path, text);
         }
         edits.extend(scratch.relink_files(&moved));
         if let Err(error) = self.vault().rename(from, to) {
@@ -1547,6 +1819,22 @@ impl Workspace {
                 self.rebuild_tree();
             }
             Cmd::Save => self.save_all(cx),
+            Cmd::CheckForUpdates => self.check_for_updates(true, cx),
+            Cmd::Update => self.update_now(cx),
+            Cmd::UpdateLater => {
+                if let Some(Offer { release, stage }) = self.offer.take() {
+                    if let Stage::Fetching(progress) = stage {
+                        progress.stop.store(true, Relaxed);
+                        self.update_task = None;
+                    }
+                    self.settings.update_later = Some((release.version.to_string(), clock() + 7 * DAY));
+                }
+            }
+            Cmd::UpdatePage => {
+                if let (Some(offer), Some(updater)) = (&self.offer, &self.updater) {
+                    cx.open_url(&updater.page(offer.release.version));
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -3150,6 +3438,7 @@ impl Render for Workspace {
                     .text_size(px(13.))
                     .child(text)
             }))
+            .children(self.offer.as_ref().map(|offer| self.render_offer(offer, cx)))
             .children(self.panel.as_ref().map(|panel| self.render_settings(panel, cx)))
             .children(self.picker.as_ref().map(|picker| self.render_picker(picker, cx)))
             .children(self.menu.as_ref().map(|menu| self.render_menu(menu, cx)))

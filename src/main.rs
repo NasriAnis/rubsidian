@@ -2,7 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use gpui::{prelude::*, *};
-use rubsidian::{assets::{Assets, LOGO}, workspace};
+use rubsidian::{assets::{Assets, LOGO}, update::Updater, workspace};
 use std::path::PathBuf;
 
 fn settings_file() -> PathBuf {
@@ -11,6 +11,11 @@ fn settings_file() -> PathBuf {
 }
 
 fn main() {
+    // Also how an update finds out whether a new version runs here.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("rubsidian {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let mut settings = workspace::Settings::load(settings_file());
     if let Some(folder) = std::env::args_os().nth(1).map(PathBuf::from) {
         let Some(folder) = std::fs::canonicalize(&folder).ok().filter(|f| f.is_dir()) else {
@@ -40,7 +45,12 @@ fn main() {
             ..Default::default()
         };
         let window = cx.open_window(options, |window, cx| {
-            cx.new(|cx| workspace::Workspace::new(settings, window, cx))
+            let updater = settings.file.as_ref().and_then(|file| Updater::new(file.with_file_name("update")));
+            cx.new(|cx| {
+                let mut workspace = workspace::Workspace::new(settings, window, cx);
+                workspace.updates_from(updater, cx);
+                workspace
+            })
         });
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {

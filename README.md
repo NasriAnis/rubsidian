@@ -14,23 +14,26 @@ the look, icon and name are its own.
 | System | File |
 | --- | --- |
 | Linux (x86_64) | [rubsidian-linux-x86_64.tar.gz](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-linux-x86_64.tar.gz) |
-| Windows (x86_64), experimental | [rubsidian-windows-x86_64.zip](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-windows-x86_64.zip) |
-| macOS (Apple Silicon), experimental | [rubsidian-macos-arm64.tar.gz](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-macos-arm64.tar.gz) |
+| Windows (x86_64), experimental | [rubsidian-windows-x86_64-setup.exe](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-windows-x86_64-setup.exe) |
+| Windows without installing, experimental | [rubsidian-windows-x86_64.zip](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-windows-x86_64.zip) |
+| macOS (Apple Silicon), experimental | [rubsidian-macos-arm64.dmg](https://github.com/NasriAnis/rubsidian/releases/latest/download/rubsidian-macos-arm64.dmg) |
 
-Unpack the file, then:
-
-- **Linux:** run `./install-linux.sh` in the unpacked folder. It adds the program, its icon and a menu entry for your
+- **Linux:** unpack the file and run `./install-linux.sh` in the unpacked folder. It adds the program, its icon and a menu entry for your
   user, without root. The download needs glibc 2.43 or newer (Ubuntu 26.04, current Arch); on an older system,
   [build it yourself](#build-it-yourself).
-- **Windows:** open `rubsidian.exe`, and keep `pdfium.dll` next to it. The program is not signed, so Windows may warn
-  the first time: choose "More info", then "Run anyway".
-- **macOS:** move `Rubsidian.app` to Applications and open it. Apple has not checked the app, so macOS blocks it the
+- **Windows:** open the installer. It adds Rubsidian to the Start menu for your user, without administrator rights. It is
+  not signed, so Windows may warn: choose "More info", then "Run anyway". From the zip, open `rubsidian.exe` and keep
+  `pdfium.dll` next to it.
+- **macOS:** open the file, drag Rubsidian onto Applications, and open it from there. Apple has not checked the app, so macOS blocks it the
   first time: allow it under System Settings, Privacy & Security, "Open Anyway".
 
 Rubsidian is developed on Linux. The Windows and macOS versions are built automatically and have not been tested by
 hand yet. If you try one, please [say how it went](https://github.com/NasriAnis/rubsidian/issues), also when it works.
 
 Then open any folder of Markdown files, such as your Obsidian vault.
+
+When there is a new version, Rubsidian tells you and asks. If you say yes, it saves your notes, updates itself and opens
+again where you were. Version 1.0.0 cannot do this yet: download the next one yourself.
 
 ## Light, fast, simple
 
@@ -58,6 +61,10 @@ of four warm starts, until the first frame. Your numbers will differ.</sub>
 
 Everything stays on your computer. Notes are plain files in the folder you choose, and settings are saved on your own
 machine. Rubsidian collects no data: there is no account, no tracking and no telemetry.
+
+It goes online for one thing: once a day it asks GitHub, where it is published, whether there is a new version. As with any
+download, GitHub sees your internet address; nothing about you or your notes is sent. You can switch this off in the
+settings.
 
 ## What it does
 
@@ -104,7 +111,7 @@ building on Ubuntu are listed under `LINUX_PACKAGES` in [build.yml](.github/work
 ## Code
 
 `vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `pdf.rs` PDF files, `editor.rs` text editing and painting,
-`workspace.rs` the window. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
+`workspace.rs` the window, `update.rs` new versions. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots. The tour above is filmed the same way, see `assets/demo/make.py`.
 
 ## License

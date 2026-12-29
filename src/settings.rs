@@ -158,6 +158,13 @@ pub struct Settings {
     /// Unset, the vault decides.
     pub image_wikilinks: Option<bool>,
     pub daily_folder: String,
+    /// Whether to look for new versions.
+    pub updates: bool,
+
+    /// When that was last done, in milliseconds since 1970.
+    pub update_checked: u64,
+    /// The version that was turned down, and until when not to ask about it again.
+    pub update_later: Option<(String, u64)>,
 
     #[serde(skip)]
     pub file: Option<PathBuf>,
@@ -183,6 +190,9 @@ impl Default for Settings {
             image_format: ImageFormat::AsCopied,
             image_wikilinks: None,
             daily_folder: String::new(),
+            updates: true,
+            update_checked: 0,
+            update_later: None,
             file: None,
         }
     }
@@ -304,6 +314,13 @@ pub const OPTIONS: &[Setting] = &[
         title: "Go on where you left off",
         help: "Opens a vault with the tabs and places from last time.",
         control: Control::Switch(|s| s.reopen, |s, v| s.reopen = v),
+        shown: ALWAYS,
+    },
+    Setting {
+        section: "General",
+        title: "Look for new versions",
+        help: "Asks GitHub once a day. Nothing is installed unless you say so.",
+        control: Control::Switch(|s| s.updates, |s, v| s.updates = v),
         shown: ALWAYS,
     },
     Setting {
