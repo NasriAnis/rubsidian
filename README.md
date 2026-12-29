@@ -7,7 +7,7 @@ Native, written in Rust on [gpui](https://crates.io/crates/gpui), with no browse
 The workflow is the one Obsidian users know (a folder of Markdown files, wikilinks, live preview);
 the look, icon and name are its own.
 
-![A tour: typing Markdown, linking notes, formulas, tables, pasting an image, copying from a PDF beside a note, switching vaults, and settings](assets/demo/demo.gif)
+![A tour: typing Markdown, linking notes, formulas, tables, pasting an image, drawing on a board, copying from a PDF beside a note, switching vaults, and settings](assets/demo/demo.gif)
 
 ## Download
 
@@ -76,11 +76,13 @@ settings.
 - Images from `![[wikilinks]]` and `![Markdown](links.png)`; Ctrl+V pastes them, saved where the vault's Obsidian settings say, or in `Attachments`
 - Pictures open in tabs from the file tree, Ctrl+O, or a note (click when reading, Ctrl+click when editing); renaming one updates the notes that show it
 - PDF files open in tabs too: scroll, zoom with Ctrl+wheel or Ctrl+Plus and Minus, select and copy text. `[[paper.pdf#page=3]]` opens a page
+- Drawings: sticky notes, shapes, arrows that stay attached, pasted pictures, text, a pen and an eraser on an endless page, sketched or clean. They are
+  `.excalidraw` files; `![[plan.excalidraw]]` shows one in a note
 - Two sides next to each other with `Ctrl+\`, for two notes, a note and a PDF, or two places in one note. Tabs can be
   dragged from side to side, and F6 switches between them
 - Opens every vault the way you left it: tabs, split, scroll position, PDF page and zoom. Ctrl+Shift+O switches
   between vaults
-- Settings with Ctrl+, for the theme, default view, text size, daily notes and how images are saved
+- Settings with Ctrl+, for the theme, default view, text size, daily notes, drawings and how images are saved
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
 
@@ -110,7 +112,7 @@ building on Ubuntu are listed under `LINUX_PACKAGES` in [build.yml](.github/work
 
 ## Code
 
-`vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `pdf.rs` PDF files, `editor.rs` text editing and painting,
+`vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `pdf.rs` PDF files, `drawing.rs` and `board.rs` drawings, `editor.rs` text editing and painting,
 `workspace.rs` the window, `update.rs` new versions. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots. The tour above is filmed the same way, see `assets/demo/make.py`.
 
@@ -120,7 +122,8 @@ Copyright (c) 2026 Nasri Anis. Rubsidian is free software under the [GNU General
 you may use, change and share it, and if you distribute a changed version, you have to share its source under the same
 license. It comes without any warranty.
 
-The logo is drawn for Rubsidian. Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL).
+The logo is drawn for Rubsidian. Icons are from [Lucide](https://lucide.dev) (ISC); the font is derived from Inter (OFL),
+and text in drawings is set in Patrick Hand (OFL).
 Math is laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) with the KaTeX fonts (OFL).
 PDF files are read by [PDFium](https://pdfium.googlesource.com/pdfium/) (Apache 2.0 and BSD), built by
 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries).

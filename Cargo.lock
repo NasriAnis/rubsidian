@@ -4905,6 +4905,7 @@ name = "rubsidian"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "futures-channel",
  "gpui",
@@ -4921,6 +4922,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "ttf-parser",
  "unicode-segmentation",
  "ureq",
  "winresource",

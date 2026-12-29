@@ -1,4 +1,5 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
+use crate::board::{self, Board};
 use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, image_size, popup_shadow};
 use crate::markdown::{self, Target};
 pub use crate::settings::{OpenTab, Session, Settings};
@@ -7,7 +8,7 @@ use crate::theme::{Theme, UI_FONT};
 use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
 use crate::pdf::{self, PdfView};
 use crate::update::{Next, Progress, Release, Updater, Version};
-use crate::vault::{self, Mention, Note, Vault, is_note, is_pdf, is_picture, is_shown, label, stem};
+use crate::vault::{self, Mention, Note, Vault, is_drawing, is_edited, is_note, is_pdf, is_picture, is_shown, label, stem};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,10 @@ pub enum Cmd {
     NewNote,
     NewNoteIn(PathBuf),
     CreateNamed(String),
+    /// Creates a drawing in a folder.
+    NewDrawing(PathBuf),
+    /// The same next to what is open.
+    NewDrawingHere,
     NewFolder(PathBuf),
     NewTab,
     CloseTab,
@@ -53,6 +58,8 @@ pub enum Cmd {
     ToggleReading,
     /// Something for the open PDF to do.
     Pdf(pdf::Op),
+    /// Something for the open drawing to do.
+    Draw(board::Op),
     ToggleTheme,
     ToggleImageLinks,
     DailyNote,
@@ -107,6 +114,7 @@ const KEYS: &[(&str, Cmd)] = &[
 /// What the command palette offers.
 const COMMANDS: &[(&str, Cmd)] = &[
     ("Create a note", Cmd::NewNote),
+    ("Create a drawing", Cmd::NewDrawingHere),
     ("Open a note", Cmd::QuickOpen),
     ("Open today's daily note", Cmd::DailyNote),
     ("Search all notes", Cmd::SearchVault),
@@ -158,6 +166,8 @@ struct Tab {
     body: Entity<Editor>,
     /// Set when the tab shows a PDF.
     pdf: Option<Entity<PdfView>>,
+    /// Set when it is a drawing. `body` is then empty and never shown.
+    drawing: Option<Entity<Board>>,
     /// What we last read from or wrote to disk, with `\n` line ends.
     saved: String,
     crlf: bool,
@@ -485,6 +495,7 @@ impl Workspace {
                     right: tab.right,
                     text: tab.body.read(cx).place(),
                     pdf: tab.pdf.as_ref().and_then(|pdf| pdf.read(cx).place()),
+                    drawing: tab.drawing.as_ref().and_then(|board| board.read(cx).place()),
                     back: tab.back.clone(),
                     forward: tab.forward.clone(),
                 })
@@ -514,6 +525,9 @@ impl Workspace {
             tab.body.update(cx, |body, cx| body.go_back_to(&open.text, cx));
             if let (Some(pdf), Some(place)) = (&tab.pdf, open.pdf) {
                 pdf.update(cx, |pdf, cx| pdf.go_back_to(place, cx));
+            }
+            if let (Some(board), Some(place)) = (&tab.drawing, open.drawing) {
+                board.update(cx, |board, cx| board.go_back_to(place, cx));
             }
             if i == session.active {
                 self.active = self.tabs.len();
@@ -881,7 +895,12 @@ impl Workspace {
         self.tabs.get(self.active)?.pdf.as_ref()
     }
 
-    /// The note, picture or PDF in front.
+    /// The drawing in front.
+    pub fn open_drawing(&self) -> Option<&Entity<Board>> {
+        self.tabs.get(self.active)?.drawing.as_ref()
+    }
+
+    /// The note, picture, PDF or drawing in front.
     pub fn open_file(&self) -> Option<PathBuf> {
         self.current_path()
     }
@@ -998,6 +1017,7 @@ impl Workspace {
         let left = &self.tabs[self.active];
         let mut handles = vec![left.body.read(cx).focus.clone(), left.title.read(cx).focus.clone(), self.focus.clone()];
         handles.extend(left.pdf.as_ref().map(|pdf| pdf.read(cx).focus.clone()));
+        handles.extend(left.drawing.as_ref().map(|board| board.read(cx).focus.clone()));
         self.save(self.active, cx);
         self.beside = Some(self.tabs[self.active].id);
         self.active = index;
@@ -1026,10 +1046,10 @@ impl Workspace {
     ) -> Option<Tab> {
         // The other side may show the same note, with text that is not saved yet.
         let twin = path.as_ref().and_then(|path| self.tabs.iter().find(|t| t.path.as_ref() == Some(path)));
-        let twin = twin.map(|t| (t.body.clone(), t.saved.clone(), t.crlf, t.dirty));
+        let twin = twin.map(|t| (t.body.clone(), t.drawing.clone(), t.saved.clone(), t.crlf, t.dirty));
         let mut raw = String::new();
         // The tab of a picture or PDF has an empty text that is never shown or saved.
-        if let Some(path) = path.as_ref().filter(|path| twin.is_none() && !is_shown(path)) {
+        if let Some(path) = path.as_ref().filter(|path| twin.is_none() && is_edited(path)) {
             match std::fs::read(self.vault().root.join(path)).map(String::from_utf8) {
                 Ok(Ok(text)) => raw = text,
                 Ok(Err(_)) => {
@@ -1074,15 +1094,27 @@ impl Workspace {
             }),
         };
         let zoom = self.zoom();
+        let draws = path.as_deref().is_some_and(is_drawing);
+        let drawing = draws.then(|| {
+            let settings = self.settings.clone();
+            cx.new(|cx| {
+                let mut board = Board::new(&text, window, cx);
+                board.configure(&settings, cx);
+                board
+            })
+        });
         let body = cx.new(|cx| {
-            let mut body = Editor::new(Mode::Document, &text, window, cx);
+            let mut body = Editor::new(Mode::Document, if draws { "" } else { &text }, window, cx);
             body.links = Some(Rc::new(links));
             body.zoom = zoom;
             body
         });
         let (saved, crlf, dirty) = match twin {
-            Some((twin, saved, crlf, dirty)) => {
+            Some((twin, board, saved, crlf, dirty)) => {
                 body.update(cx, |body, cx| body.join(twin.read(cx)));
+                if let (Some(drawing), Some(board)) = (&drawing, board) {
+                    drawing.update(cx, |drawing, cx| drawing.join(board.read(cx)));
+                }
                 (saved, crlf, dirty)
             }
             None => (text, crlf, false),
@@ -1120,6 +1152,17 @@ impl Workspace {
             }),
         ];
         // The page number is shown outside of the view.
+        if let Some(board) = &drawing {
+            subscriptions.push(cx.observe(board, |_, _, cx| cx.notify()));
+            subscriptions.push(cx.subscribe(board, move |this, _, event, cx| match event {
+                board::Event::Changed => this.edited(id, cx),
+                board::Event::Unreadable => this.say("This picture could not be read", cx),
+                board::Event::Menu(at) => {
+                    let items = this.drawing_menu(cx);
+                    this.open_menu(*at, items, cx);
+                }
+            }));
+        }
         subscriptions.extend(pdf.as_ref().map(|pdf| cx.observe(pdf, |_, _, cx| cx.notify())));
         Some(Tab {
             id,
@@ -1131,6 +1174,7 @@ impl Workspace {
             title,
             body,
             pdf,
+            drawing,
             saved,
             crlf,
             dirty,
@@ -1238,7 +1282,10 @@ impl Workspace {
             Some(tab) => window.focus(&tab.body.read(cx).focus.clone(), cx),
             None => match self.open_pdf() {
                 Some(pdf) => window.focus(&pdf.read(cx).focus.clone(), cx),
-                None => window.focus(&self.focus, cx),
+                None => match self.open_drawing() {
+                    Some(board) => window.focus(&board.read(cx).focus.clone(), cx),
+                    None => window.focus(&self.focus, cx),
+                },
             },
         }
         cx.notify();
@@ -1408,14 +1455,33 @@ impl Workspace {
         }
     }
 
+    fn new_drawing(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_vault() {
+            return;
+        }
+        let text = crate::drawing::Scene::default().to_text();
+        match self.vault().add_attachment(folder, "Drawing", vault::DRAWING, text.as_bytes()) {
+            Ok(path) => {
+                self.rescan(cx);
+                self.open(&path, false, window, cx);
+            }
+            Err(error) => self.say(format!("Could not create the drawing: {error}"), cx),
+        }
+    }
+
     fn edited(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             tab.dirty = true;
             if let Some(path) = tab.path.clone() {
-                let body = tab.body.clone();
+                let (body, drawing) = (tab.body.clone(), tab.drawing.clone());
                 // The same note on the other side changes along.
                 for twin in self.tabs.iter_mut().filter(|t| t.id != id && t.path.as_ref() == Some(&path)) {
                     twin.dirty = true;
+                    if let (Some(drawing), Some(twin)) = (&drawing, &twin.drawing) {
+                        let scene = drawing.read(cx).scene();
+                        twin.update(cx, |twin, cx| twin.mirror(scene, cx));
+                        continue;
+                    }
                     let text = body.read(cx).text().to_string();
                     twin.body.update(cx, |twin, cx| twin.mirror(&text, cx));
                 }
@@ -1438,16 +1504,21 @@ impl Workspace {
     fn save(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let vault = self.vault();
         let tab = &mut self.tabs[index];
-        let Some(path) = tab.path.clone().filter(|path| tab.dirty && !is_shown(path)) else { return true };
+        let Some(path) = tab.path.clone().filter(|path| tab.dirty && is_edited(path)) else { return true };
         let full = vault.root.join(&path);
-        let text = tab.body.read(cx).text().to_string();
+        let text = match &tab.drawing {
+            Some(board) if board.read(cx).is_broken() => return true,
+            Some(board) => board.read(cx).to_text(),
+            None => tab.body.read(cx).text().to_string(),
+        };
         let mut conflict = None;
         // Another program may have changed the file since we read it: keep its version too.
         if let Ok(disk) = std::fs::read(&full) {
             let theirs = String::from_utf8_lossy(&disk).replace("\r\n", "\n");
             if theirs != tab.saved && theirs != text {
                 let folder = path.parent().unwrap_or(Path::new(""));
-                let copy = vault.free_path(folder, &format!("{} (conflict)", stem(&path)), ".md");
+                let ending = if is_drawing(&path) { ".excalidraw" } else { ".md" };
+                let copy = vault.free_path(folder, &format!("{} (conflict)", stem(&path)), ending);
                 if let Err(error) = std::fs::copy(&full, vault.root.join(&copy)) {
                     self.say(format!("Not saved, the file changed on disk: {error}"), cx);
                     return false;
@@ -1467,12 +1538,23 @@ impl Workspace {
         self.generation += 1;
         let modified = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
         drop(vault);
-        let known = Arc::make_mut(&mut *self.vault.borrow_mut())
-            .notes
-            .insert(path, Note { modified, text: out.into() })
-            .is_some();
+        let drawing = is_drawing(&path);
+        let known = {
+            let mut vault = self.vault.borrow_mut();
+            let vault = Arc::make_mut(&mut *vault);
+            match drawing {
+                true => vault.drawings.insert(path, modified).is_some(),
+                false => vault.notes.insert(path, Note { modified, text: out.into() }).is_some(),
+            }
+        };
+        if drawing {
+            // Notes that show it have to look again.
+            for tab in self.tabs.iter().filter(|t| t.drawing.is_none()) {
+                tab.body.update(cx, |body, cx| body.refresh(cx));
+            }
+        }
         if let Some(copy) = conflict {
-            self.say(format!("This note changed on disk. The other version is in “{}”", stem(&copy)), cx);
+            self.say(format!("This {} changed on disk. The other version is in “{}”", if drawing { "drawing" } else { "note" }, stem(&copy)), cx);
         }
         if !known {
             self.rescan(cx);
@@ -1485,6 +1567,18 @@ impl Workspace {
         let vault = self.vault();
         let mut gone = false;
         for tab in self.tabs.iter_mut().filter(|t| !t.dirty) {
+            if let (Some(path), Some(board)) = (&tab.path, &tab.drawing)
+                && vault.can_open(path)
+            {
+                let Ok(text) = std::fs::read_to_string(vault.root.join(path)) else { continue };
+                let plain = text.replace("\r\n", "\n");
+                if plain != tab.saved {
+                    board.update(cx, |board, cx| board.load(&plain, cx));
+                    tab.crlf = text.contains("\r\n");
+                    tab.saved = plain;
+                }
+                continue;
+            }
             let Some(path) = tab.path.as_ref().filter(|path| !is_shown(path) || !vault.can_open(path)) else { continue };
             match vault.notes.get(path) {
                 Some(note) => {
@@ -1669,6 +1763,8 @@ impl Workspace {
                 }
             }
             Cmd::NewNoteIn(folder) => self.new_note(&folder, window, cx),
+            Cmd::NewDrawing(folder) => self.new_drawing(&folder, window, cx),
+            Cmd::NewDrawingHere => self.new_drawing(&folder, window, cx),
             Cmd::CreateNamed(name) => self.create_named(&name, false, window, cx),
             Cmd::NewFolder(parent) if self.has_vault() => {
                 let path = self.vault().free_path(&parent, "New folder", "");
@@ -1759,6 +1855,12 @@ impl Workspace {
             Cmd::Pdf(op) => {
                 if let Some(pdf) = self.open_pdf().cloned() {
                     pdf.update(cx, |pdf, cx| pdf.perform(op, cx));
+                }
+            }
+            Cmd::Draw(op) => {
+                if let Some(board) = self.open_drawing().cloned() {
+                    board.update(cx, |board, cx| board.perform(op, window, cx));
+                    self.focus_active(window, cx);
                 }
             }
             Cmd::ToggleTheme => {
@@ -1856,6 +1958,9 @@ impl Workspace {
                 body.zoom = zoom;
                 body.refresh(cx);
             });
+            if let Some(board) = &tab.drawing {
+                board.update(cx, |board, cx| board.configure(&self.settings, cx));
+            }
         }
         window.refresh();
     }
@@ -2036,6 +2141,29 @@ impl Workspace {
         items.into_iter().map(|(icon, label, op)| (icon, label, Cmd::Editor(op))).collect()
     }
 
+    /// What a right-click in a drawing offers.
+    fn drawing_menu(&self, cx: &App) -> MenuItems {
+        use board::Op;
+        let chosen = self.open_drawing().is_some_and(|board| board.read(cx).has_selection());
+        let items: &[(&'static str, &'static str, Op)] = match chosen {
+            true => &[
+                ("scissors", "Cut", Op::Cut),
+                ("copy", "Copy", Op::Copy),
+                ("clipboard", "Paste", Op::Paste),
+                ("plus", "Duplicate", Op::Duplicate),
+                ("between-horizontal-start", "Bring to front", Op::Front),
+                ("between-horizontal-start", "Send to back", Op::Back),
+                ("trash", "Delete", Op::Delete),
+            ],
+            false => &[
+                ("clipboard", "Paste", Op::Paste),
+                ("square", "Select all", Op::SelectAll),
+                ("maximize", "Show everything", Op::Fit),
+            ],
+        };
+        items.iter().map(|(icon, label, op)| (*icon, *label, Cmd::Draw(*op))).collect()
+    }
+
     fn note_menu(path: &Path) -> MenuItems {
         let path = path.to_path_buf();
         let mut items = vec![
@@ -2055,6 +2183,7 @@ impl Workspace {
         let path = path.to_path_buf();
         let mut items = vec![
             ("square-pen", "New note here", Cmd::NewNoteIn(path.clone())),
+            ("shapes", "New drawing here", Cmd::NewDrawing(path.clone())),
             ("folder-plus", "New folder here", Cmd::NewFolder(path.clone())),
         ];
         if !path.as_os_str().is_empty() {
@@ -2121,6 +2250,7 @@ impl Workspace {
             )
             .child(self.button("file", "Open a note", false, Cmd::QuickOpen, cx))
             .child(self.button("calendar-days", "Today's daily note", false, Cmd::DailyNote, cx))
+            .child(self.button("shapes", "New drawing", false, Cmd::NewDrawingHere, cx))
             .child(self.button("terminal", "Commands", false, Cmd::Palette, cx))
             .child(div().flex_1())
             .child(self.button("folder-input", "Switch vault", false, Cmd::SwitchVault, cx))
@@ -2296,6 +2426,7 @@ impl Workspace {
             _ if folder => None,
             _ if is_picture(path) => Some("image"),
             _ if is_pdf(path) => Some("file"),
+            _ if is_drawing(path) => Some("shapes"),
             _ => None,
         };
         let name = if folder { path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { label(path) };
@@ -2458,6 +2589,7 @@ impl Workspace {
         let what = match self.current_path() {
             Some(path) if is_picture(&path) => "picture",
             Some(path) if is_pdf(&path) => "PDF",
+            Some(path) if is_drawing(&path) => "drawing",
             _ => "note",
         };
         let title = match pane {
@@ -2575,6 +2707,7 @@ impl Workspace {
             Some(tab) if tab.path.is_some() => {
                 let path = tab.path.as_deref().unwrap();
                 match &tab.pdf {
+                    _ if tab.drawing.is_some() => self.render_drawing(tab, path, cx),
                     Some(pdf) => self.render_pdf(tab, path, pdf, cx),
                     None if is_picture(path) => self.render_picture(tab, path, cx),
                     None => self.render_note(tab, path, cx),
@@ -2776,6 +2909,35 @@ impl Workspace {
         let tools = vec![
             self.button("minus", "Zoom out", false, Cmd::Pdf(pdf::Op::ZoomOut), cx),
             self.button("plus", "Zoom in", false, Cmd::Pdf(pdf::Op::ZoomIn), cx),
+        ];
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.render_header(tab, path, tools, Self::note_menu(path), cx))
+            .child(div().flex_1().min_h_0().child(view.clone()))
+            .child(Self::render_status(facts, Theme::get(cx)))
+    }
+
+    fn render_drawing(&self, tab: &Tab, path: &Path, cx: &Context<Self>) -> Div {
+        let Some(view) = &tab.drawing else { return div() };
+        let (count, zoom, links) = (view.read(cx).count(), view.read(cx).zoom(), self.backlinks.len());
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let mut facts = vec![];
+        if self.is_used(tab) {
+            facts.push(plural(links, "backlink"));
+        }
+        facts.push(plural(count, "object"));
+        facts.push(format!("{:.0}%", zoom * 100.));
+        let tool = |name, label, op| self.button(name, label, false, Cmd::Draw(op), cx);
+        let tools = vec![
+            tool("undo", "Undo", board::Op::Undo),
+            tool("redo", "Redo", board::Op::Redo),
+            tool("minus", "Zoom out", board::Op::ZoomOut),
+            tool("plus", "Zoom in", board::Op::ZoomIn),
+            tool("maximize", "Show everything", board::Op::Fit),
         ];
         div()
             .relative()
@@ -3450,5 +3612,6 @@ pub fn init(cx: &mut App) {
     cx.text_system().add_fonts(crate::assets::fonts()).expect("bundled fonts load");
     crate::editor::bind_keys(cx);
     crate::pdf::bind_keys(cx);
+    board::bind_keys(cx);
     bind_keys(cx);
 }

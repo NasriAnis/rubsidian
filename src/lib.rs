@@ -1,4 +1,6 @@
 pub mod assets;
+pub mod board;
+pub mod drawing;
 pub mod editor;
 pub mod markdown;
 pub mod math;

@@ -2,6 +2,7 @@
 use gpui::*;
 use std::prelude::v1::test; // gpui exports a `test` macro of its own
 use rubsidian::assets::Assets;
+use rubsidian::board::{self, Look, Tool};
 use rubsidian::editor::{Op, TableOp};
 use rubsidian::markdown;
 use rubsidian::workspace::{self, Cmd, Session, Settings, Workspace};
@@ -20,6 +21,11 @@ struct Ui {
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().flatten() {
+        // Not what trying out the app left there, only the folders and notes of the sample.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !entry.path().is_dir() && !name.ends_with(".md") {
+            continue;
+        }
         let target = to.join(entry.file_name());
         if entry.path().is_dir() { copy(&entry.path(), &target) } else { fs::copy(entry.path(), target).map(|_| ()).unwrap() }
     }
@@ -1226,7 +1232,7 @@ fn settings_change_how_the_app_works() {
     ui.keys("ctrl-,");
     ui.shot("dark-settings");
     // The sections are in the list on the left, see the screenshot.
-    ui.click(300., 265., MouseButton::Left);
+    ui.click(300., 301., MouseButton::Left);
     ui.shot("dark-settings-images");
     ui.run(Cmd::Set(option("Save pasted images in"), 3));
     ui.run(Cmd::Set(option("Name pasted images"), 1));
@@ -1361,6 +1367,25 @@ impl Film {
         self.hold(ms);
     }
 
+    /// Moves the mouse along these places with the button held.
+    fn drag(&mut self, places: &[(f32, f32)]) {
+        let button = MouseButton::Left;
+        for step in 0..=places.len() {
+            let (x, y) = places[step.min(places.len() - 1)];
+            let position = point(px(x), px(y));
+            let event = if step == 0 {
+                PlatformInput::MouseDown(MouseDownEvent { button, position, click_count: 1, ..Default::default() })
+            } else if step == places.len() {
+                PlatformInput::MouseUp(MouseUpEvent { button, position, click_count: 1, ..Default::default() })
+            } else {
+                PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), ..Default::default() })
+            };
+            self.ui.cx.update_window(self.ui.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            self.ui.settle();
+            self.hold(45);
+        }
+    }
+
     /// Moves the mouse over the PDF with the button held, `from` the left edge of a line to its right.
     fn select(&mut self, y: f32, from: f32, to: f32) {
         let button = MouseButton::Left;
@@ -1467,9 +1492,49 @@ fn films_the_demo() {
     film.press("ctrl-v", 1300);
     film.press("enter", 300);
 
-    film.caption = "Open a PDF next to your notes";
+    film.caption = "Draw on a board: sticky notes come one after another with Tab";
     film.ui.run(Cmd::ToggleRight);
-    film.hold(400);
+    film.ui.keys("ctrl-t");
+    film.ui.run(Cmd::NewDrawingHere);
+    film.hold(600);
+    film.ui.keys("n");
+    film.ui.click(620., 270., MouseButton::Left);
+    film.hold(250);
+    film.write("Which planet next?");
+    film.press("tab", 250);
+    film.write("Mars has two moons");
+    film.press("escape", 250);
+    film.ui.draw(board::Op::Look(Look::Paper(4)));
+    film.hold(600);
+    film.caption = "The plus adds a connected one";
+    film.ui.click(800., 379., MouseButton::Left);
+    film.hold(350);
+    film.write("Phobos and Deimos");
+    film.press("escape", 200);
+    film.press("escape", 700);
+    film.caption = "Shapes, arrows, and a pen for the rest";
+    film.ui.keys("o");
+    film.drag(&(0..=10).map(|i| (505. + 18. * i as f32, 440. + 17. * i as f32)).collect::<Vec<_>>());
+    film.press("escape", 100);
+    film.ui.keys("p");
+    film.ui.draw(board::Op::Look(Look::Ink(2)));
+    // A sun in one stroke.
+    film.drag(&(0..=48).map(|i| {
+        let (turn, far) = (i as f32 / 48. * std::f32::consts::TAU, if i % 4 < 2 { 40. } else { 24. });
+        (595. + far * turn.cos(), 525. + far * turn.sin())
+    }).collect::<Vec<_>>());
+    film.hold(500);
+    film.caption = "Pictures can be pasted here too";
+    film.ui.keys("v");
+    film.ui.click(1000., 460., MouseButton::Left);
+    film.press("ctrl-v", 300);
+    film.press("escape", 1300);
+    film.caption = "Show the drawing in a note";
+    film.press("ctrl-w", 500);
+    film.write("![[Drawing.excalidraw]]");
+    film.press("enter", 2200);
+
+    film.caption = "Open a PDF next to your notes";
     film.press("ctrl-\\", 800);
     film.press("ctrl-o", 300);
     film.write("orbits");
@@ -1646,4 +1711,463 @@ fn updates_only_when_told_to() {
     }
     ui.run(Cmd::Settings);
     ui.shot("light-settings-general");
+}
+
+impl Ui {
+    /// Presses the mouse, moves it through the places and lets go.
+    fn drag_along(&mut self, places: &[(f32, f32)]) {
+        let button = MouseButton::Left;
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let mut events = vec![PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: at(places[0]),
+            click_count: 1,
+            ..Default::default()
+        })];
+        events.extend(places[1..].iter().map(|to| {
+            PlatformInput::MouseMove(MouseMoveEvent { position: at(*to), pressed_button: Some(button), ..Default::default() })
+        }));
+        let position = at(places[places.len() - 1]);
+        events.push(PlatformInput::MouseUp(MouseUpEvent { button, position, click_count: 1, ..Default::default() }));
+        for event in events {
+            self.cx.update_window(self.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            self.settle();
+        }
+    }
+
+    fn double_click(&mut self, x: f32, y: f32) {
+        let (button, position) = (MouseButton::Left, point(px(x), px(y)));
+        for event in [
+            PlatformInput::MouseDown(MouseDownEvent { button, position, click_count: 2, ..Default::default() }),
+            PlatformInput::MouseUp(MouseUpEvent { button, position, click_count: 2, ..Default::default() }),
+        ] {
+            self.cx.update_window(self.window, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            self.settle();
+        }
+    }
+
+    /// What is in a drawing on disk, once it is saved.
+    fn elements(&mut self, path: &str) -> Vec<serde_json::Value> {
+        self.wait(600);
+        let file: serde_json::Value = serde_json::from_str(&self.read(path)).unwrap();
+        file["elements"].as_array().unwrap().clone()
+    }
+
+    fn draw(&mut self, op: board::Op) {
+        self.run(Cmd::Draw(op));
+    }
+}
+
+const DRAWING: &str = "Drawing.excalidraw";
+
+#[test]
+fn drawings_are_made_with_the_mouse() {
+    let mut ui = Ui::new(false, true);
+    ui.run(Cmd::NewDrawingHere);
+    ui.shot("dark-drawing-empty");
+    let number = |value: &serde_json::Value| value.as_f64().unwrap();
+
+    // Two shapes with text, and an arrow that sticks to both.
+    ui.keys("r");
+    ui.drag_along(&[(560., 250.), (600., 300.), (720., 340.)]);
+    ui.keys("enter");
+    ui.type_text("Seeds");
+    ui.keys("escape");
+    ui.draw(board::Op::Tool(Tool::Ellipse));
+    ui.drag_along(&[(800., 420.), (850., 450.), (960., 520.)]);
+    ui.double_click(880., 470.);
+    ui.type_text("Plants");
+    ui.keys("escape");
+    ui.keys("a");
+    ui.drag_along(&[(640., 300.), (700., 350.), (860., 460.)]);
+    let all = ui.elements(DRAWING);
+    let kinds: Vec<_> = all.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["rectangle", "text", "ellipse", "text", "arrow"]);
+    assert_eq!(all[1]["text"], "Seeds");
+    assert_eq!(all[1]["containerId"], all[0]["id"]);
+    assert_eq!(all[4]["startBinding"]["elementId"], all[0]["id"]);
+    assert_eq!(all[4]["endBinding"]["elementId"], all[2]["id"]);
+    assert_eq!(all[0]["boundElements"].as_array().unwrap().len(), 2);
+
+    // Moving a shape takes its text and the arrow along.
+    let end = |all: &[serde_json::Value]| number(&all[4]["x"]) + number(&all[4]["points"][1][0]);
+    ui.keys("escape");
+    ui.drag_along(&[(805., 470.), (850., 450.), (905., 470.)]);
+    let moved = ui.elements(DRAWING);
+    assert_eq!(number(&moved[2]["x"]) - number(&all[2]["x"]), 100.);
+    assert_eq!(number(&moved[3]["x"]) - number(&all[3]["x"]), 100.);
+    assert!(end(&moved) > end(&all) + 40.);
+    ui.shot("dark-drawing-arrow");
+
+    // The pen, text of its own, and looks.
+    ui.keys("escape p");
+    let wave: Vec<_> = (0..60).map(|i| (560. + i as f32 * 4., 620. + (i as f32 / 6.).sin() * 30.)).collect();
+    ui.drag_along(&wave);
+    ui.keys("t");
+    ui.click(560., 440., MouseButton::Left);
+    ui.type_text("one");
+    ui.keys("enter");
+    ui.type_text("two");
+    ui.keys("escape");
+    let all = ui.elements(DRAWING);
+    assert_eq!(all[5]["type"], "freedraw");
+    assert!(all[5]["points"].as_array().unwrap().len() > 50);
+    assert_eq!(all[6]["text"], "one\ntwo");
+    ui.keys("escape");
+    ui.click(560., 300., MouseButton::Left);
+    ui.draw(board::Op::Look(Look::Fill(1)));
+    ui.draw(board::Op::Look(Look::Ink(1)));
+    ui.shot("dark-drawing-looks");
+    assert_eq!(ui.elements(DRAWING)[0]["backgroundColor"], "#f6d5c5");
+
+    // Escape closes a menu. A save in the middle of a drag stores nothing half done.
+    let done = ui.elements(DRAWING);
+    ui.click(640., 300., MouseButton::Right);
+    ui.shot("dark-drawing-menu");
+    ui.keys("escape");
+    ui.shot("dark-drawing-menu-closed");
+    ui.keys("t");
+    ui.click(560., 540., MouseButton::Left);
+    ui.type_text("x");
+    ui.keys("escape r");
+    let down = MouseDownEvent { button: MouseButton::Left, position: point(px(700.), px(560.)), click_count: 1, ..Default::default() };
+    ui.cx.update_window(ui.window, |_, window, cx| window.dispatch_event(PlatformInput::MouseDown(down), cx)).unwrap();
+    assert_eq!(ui.elements(DRAWING).len(), done.len() + 1);
+    ui.click(700., 560., MouseButton::Left);
+    ui.keys("escape ctrl-z");
+    assert_eq!(ui.elements(DRAWING), done);
+
+    // Undo goes back through all of it, and redo forward again.
+    let done = ui.elements(DRAWING);
+    for _ in 0..12 {
+        ui.keys("ctrl-z");
+    }
+    assert!(ui.elements(DRAWING).is_empty());
+    // One less than there are, as the last one was undone before.
+    for _ in 0..10 {
+        ui.keys("ctrl-shift-z");
+    }
+    assert_eq!(ui.elements(DRAWING), done);
+
+    // The eraser takes a shape with its text; the arrow lets go.
+    ui.keys("e");
+    ui.drag_along(&[(540., 280.), (580., 280.)]);
+    let left = ui.elements(DRAWING);
+    assert_eq!(left.len(), done.len() - 2);
+    assert!(left.iter().find(|e| e["type"] == "arrow").unwrap()["startBinding"].is_null());
+    ui.run(Cmd::ToggleTheme);
+    ui.shot("light-drawing");
+}
+
+#[test]
+fn drawings_are_resized_turned_and_copied() {
+    let mut ui = Ui::new(false, true);
+    ui.run(Cmd::NewDrawingHere);
+    let number = |value: &serde_json::Value| value.as_f64().unwrap();
+    ui.keys("d");
+    ui.drag_along(&[(600., 300.), (700., 400.), (760., 420.)]);
+    ui.keys("enter");
+    ui.type_text("turned about");
+    ui.keys("escape");
+    let old = ui.elements(DRAWING);
+    // The corner handle sits just outside.
+    ui.drag_along(&[(765., 425.), (800., 450.), (825., 485.)]);
+    let new = ui.elements(DRAWING);
+    assert_eq!(new[0]["x"], old[0]["x"]);
+    assert_eq!(number(&new[0]["width"]), 225.);
+    assert_eq!(number(&new[0]["height"]), 185.);
+    // The handle at the bottom left turns it.
+    ui.drag_along(&[(577., 508.), (570., 400.), (605., 300.)]);
+    let new = ui.elements(DRAWING);
+    assert!((number(&new[0]["angle"]) - 1.42).abs() < 0.05, "{}", new[0]["angle"]);
+    assert_eq!(new[1]["angle"], new[0]["angle"]);
+    ui.shot("dark-drawing-turned");
+
+    ui.keys("ctrl-a ctrl-c ctrl-v ctrl-d");
+    let all = ui.elements(DRAWING);
+    assert_eq!(all.len(), 6);
+    assert_eq!(all[5]["containerId"], all[4]["id"]);
+    ui.keys("delete ctrl-a delete");
+    assert!(ui.elements(DRAWING).is_empty());
+}
+
+#[test]
+fn drawings_show_in_notes_and_come_back() {
+    let mut ui = Ui::new(false, true);
+    ui.run(Cmd::NewDrawingHere);
+    ui.keys("r");
+    ui.drag_along(&[(560., 250.), (600., 300.), (760., 400.)]);
+    ui.keys("enter");
+    ui.type_text("shown in a note, also when it is long");
+    ui.keys("escape");
+    ui.wait(600);
+    fs::write(ui.dir.path().join("Note.md"), "above\n\n![[Drawing.excalidraw]]\n\nbelow\n").unwrap();
+    ui.wait(2100);
+    ui.run(Cmd::OpenBeside("Note.md".into()));
+    ui.shot("dark-drawing-embed");
+
+    // The same drawing on both sides stays the same.
+    ui.run(Cmd::OpenBeside(DRAWING.into()));
+    ui.run(Cmd::OtherSide);
+    ui.run(note(DRAWING));
+    ui.keys("ctrl-a delete");
+    assert!(ui.elements(DRAWING).is_empty());
+    ui.run(Cmd::OtherSide);
+    ui.keys("ctrl-z");
+    assert_eq!(ui.elements(DRAWING).len(), 2);
+    ui.shot("dark-drawing-split");
+    let texts = ui.read(DRAWING);
+
+    // Renaming keeps the link.
+    ui.run(Cmd::Rename(DRAWING.into()));
+    ui.keys("ctrl-a");
+    ui.type_text("Plan");
+    ui.keys("enter");
+    assert_eq!(ui.read("Plan.excalidraw"), texts);
+    assert!(ui.read("Note.md").contains("![[Plan.excalidraw]]"));
+}
+
+#[test]
+fn drawings_are_never_lost() {
+    let mut ui = Ui::new(false, true);
+    let path = ui.dir.path().join("Broken.excalidraw");
+    fs::write(&path, "{ not a drawing").unwrap();
+    ui.wait(2100);
+    ui.run(note("Broken.excalidraw"));
+    ui.shot("dark-drawing-broken");
+    ui.keys("r");
+    ui.drag_along(&[(560., 250.), (700., 400.)]);
+    ui.type_text("abc");
+    ui.keys("ctrl-v delete ctrl-s");
+    ui.wait(2100);
+    assert_eq!(ui.read("Broken.excalidraw"), "{ not a drawing");
+
+    // Another program writes while something here is not saved yet.
+    ui.run(Cmd::NewDrawingHere);
+    ui.keys("r");
+    ui.drag_along(&[(560., 250.), (600., 300.), (760., 400.)]);
+    let theirs = r#"{"type":"excalidraw","elements":[]}"#;
+    fs::write(ui.dir.path().join(DRAWING), theirs).unwrap();
+    assert_eq!(ui.elements(DRAWING).len(), 1);
+    assert_eq!(ui.read("Drawing (conflict).excalidraw"), theirs);
+    // And while nothing is.
+    fs::write(ui.dir.path().join(DRAWING), theirs).unwrap();
+    ui.wait(2100);
+    ui.keys("o");
+    ui.drag_along(&[(560., 250.), (600., 300.), (760., 400.)]);
+    let all = ui.elements(DRAWING);
+    assert_eq!((all.len(), all[0]["type"].as_str()), (1, Some("ellipse")));
+}
+
+#[test]
+fn big_drawings_stay_responsive() {
+    let mut ui = Ui::new(false, true);
+    let mut elements = vec![];
+    for i in 0..600 {
+        let (x, y) = (i % 30 * 60, i / 30 * 50);
+        let kind = ["rectangle", "ellipse", "diamond"][i % 3];
+        elements.push(serde_json::json!({ "id": format!("e{i}"), "type": kind, "x": x, "y": y, "width": 45, "height": 35, "seed": i }));
+    }
+    let points: Vec<_> = (0..2000).map(|i| [i as f64, (i as f64 / 20.).sin() * 200. + 500.]).collect();
+    elements.push(serde_json::json!({ "id": "pen", "type": "freedraw", "x": 0, "y": 0, "points": points }));
+    let file = serde_json::json!({ "type": "excalidraw", "elements": elements });
+    fs::write(ui.dir.path().join("Big.excalidraw"), file.to_string()).unwrap();
+    ui.wait(2100);
+    ui.run(note("Big.excalidraw"));
+    ui.shot("dark-drawing-big");
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        ui.cx.update_window(ui.window, |_, window, cx| {
+            window.refresh();
+            let arena = window.draw(cx);
+            arena.clear(cx)
+        }).unwrap();
+    }
+    let each = start.elapsed() / 10;
+    println!("per frame with 600 shapes: {each:?}");
+    assert!(each < Duration::from_millis(250), "{each:?}");
+}
+
+#[test]
+fn drawings_keep_their_place_after_a_restart() {
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::stored(config.path());
+    ui.run(Cmd::NewDrawingHere);
+    ui.keys("o");
+    ui.drag_along(&[(560., 250.), (600., 300.), (760., 400.)]);
+    ui.draw(board::Op::ZoomIn);
+    ui.keys("h");
+    ui.drag_along(&[(560., 250.), (600., 300.), (760., 400.)]);
+    ui.wait(2100);
+    let before = ui.session();
+    assert!(before.tabs[0].drawing.as_ref().unwrap().zoom > 1.2);
+    let mut ui = ui.restart(config.path());
+    assert_eq!(ui.session(), before);
+}
+
+#[test]
+fn sticky_notes_grow_and_connect() {
+    let mut ui = Ui::new(false, true);
+    ui.run(Cmd::NewDrawingHere);
+    let number = |value: &serde_json::Value| value.as_f64().unwrap();
+    let size = |all: &[serde_json::Value], text: &str| {
+        number(&all.iter().find(|e| e["originalText"] == text).unwrap()["fontSize"])
+    };
+    ui.keys("n");
+    ui.click(640., 300., MouseButton::Left);
+    ui.type_text("Buy");
+    let short = ui.elements(DRAWING);
+    assert_eq!(short.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(), ["rectangle", "text"]);
+    assert_eq!(short[1]["text"], "Buy");
+    let long = " seeds for the raised beds, and ask about compost for the tomatoes in spring";
+    ui.type_text(long);
+    let all = ui.elements(DRAWING);
+    // The text gets smaller, the paper stays as it is.
+    assert!(size(&all, &format!("Buy{long}")) < size(&short, "Buy"));
+    assert_eq!((number(&all[0]["width"]), number(&all[0]["height"])), (160., 160.));
+    assert!(number(&all[1]["height"]) <= 160.);
+
+    // Tab goes on with the next one.
+    ui.keys("tab");
+    ui.type_text("Water");
+    ui.keys("escape");
+    let all = ui.elements(DRAWING);
+    assert_eq!(all.len(), 4);
+    assert_eq!(number(&all[2]["x"]) - number(&all[0]["x"]), 180.);
+    ui.draw(board::Op::Look(Look::Paper(4)));
+    assert_eq!(ui.elements(DRAWING)[2]["backgroundColor"], "#a8d5e2");
+    assert_eq!(ui.elements(DRAWING)[2]["strokeColor"], "transparent");
+
+    // The plus below adds a connected one, as one step.
+    ui.shot("dark-sticky-selected");
+    ui.click(820., 409., MouseButton::Left);
+    ui.type_text("Weekly");
+    ui.keys("escape");
+    let all = ui.elements(DRAWING);
+    assert_eq!(all.len(), 7);
+    let arrow = all.iter().find(|e| e["type"] == "arrow").unwrap();
+    assert_eq!(arrow["startBinding"]["elementId"], all[2]["id"]);
+    let new = all.iter().find(|e| e["originalText"] == "Weekly").unwrap();
+    assert_eq!(arrow["endBinding"]["elementId"], new["containerId"]);
+    ui.keys("escape");
+    ui.shot("dark-sticky");
+    ui.keys("ctrl-z");
+    assert_eq!(ui.elements(DRAWING).len(), 4);
+
+    // Pulled out, it is an arrow to whatever is there.
+    ui.click(640., 300., MouseButton::Left);
+    ui.drag_along(&[(640., 409.), (640., 450.), (640., 500.)]);
+    let all = ui.elements(DRAWING);
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[4]["startBinding"]["elementId"], all[0]["id"]);
+    assert!(all[4]["endBinding"].is_null());
+    ui.run(Cmd::ToggleTheme);
+    ui.keys("escape");
+    ui.shot("light-sticky");
+}
+
+#[test]
+fn drawings_hold_pictures() {
+    let mut ui = Ui::new(false, true);
+    let dir = ui.dir.path().to_path_buf();
+    let file = |ui: &mut Ui, name: &str| -> serde_json::Value {
+        ui.wait(600);
+        serde_json::from_str(&ui.read(name)).unwrap()
+    };
+    let near = |value: &serde_json::Value, to: f64| (value.as_f64().unwrap() - to).abs() < 0.5;
+    // Something with a clear top left, so that turning shows.
+    let mut chart = picture(320, 200, [250, 244, 230, 255]);
+    for (x, y, pixel) in chart.enumerate_pixels_mut() {
+        if x < 60 && y < 60 {
+            *pixel = image::Rgba([40, 90, 200, 255]);
+        } else if y > 190 - x / 2 {
+            *pixel = image::Rgba([200, 80, 50, 255]);
+        }
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    chart.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let bytes = bytes.into_inner();
+    let copied = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes.clone()));
+
+    ui.run(Cmd::NewDrawingHere);
+    ui.copy_item(copied.clone());
+    ui.keys("ctrl-v");
+    let all = file(&mut ui, DRAWING);
+    let first = all["elements"][0].clone();
+    assert_eq!((first["type"].as_str(), first["status"].as_str()), (Some("image"), Some("saved")));
+    assert!(near(&first["width"], 320.) && near(&first["height"], 200.));
+    // The picture is in the file just as it was copied.
+    let stored = &all["files"][first["fileId"].as_str().unwrap()];
+    assert_eq!(stored["mimeType"], "image/png");
+    use base64::prelude::{BASE64_STANDARD, Engine};
+    let data = stored["dataURL"].as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap();
+    assert_eq!(BASE64_STANDARD.decode(data).unwrap(), bytes);
+    ui.shot("dark-picture");
+
+    // Undone, it is gone from the file too; redone, it is back.
+    ui.keys("ctrl-z");
+    let none = file(&mut ui, DRAWING);
+    assert!(none["elements"].as_array().unwrap().is_empty() && none["files"].as_object().unwrap().is_empty());
+    ui.keys("ctrl-shift-z");
+    assert_eq!(file(&mut ui, DRAWING)["files"].as_object().unwrap().len(), 1);
+
+    // Copies share it, also while text is being typed.
+    ui.keys("ctrl-a ctrl-d ctrl-z t");
+    ui.click(500., 700., MouseButton::Left);
+    ui.type_text("Chart");
+    ui.copy_item(copied);
+    ui.keys("ctrl-v");
+    let all = file(&mut ui, DRAWING);
+    let kinds: Vec<_> = all["elements"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["image", "text", "image"]);
+    assert_eq!(all["files"].as_object().unwrap().len(), 1);
+    ui.draw(board::Op::Look(Look::Opacity(2)));
+    ui.shot("dark-picture-faded");
+    ui.keys("ctrl-a ctrl-c");
+
+    // Into another drawing they take the picture along.
+    ui.run(Cmd::NewDrawingHere);
+    ui.keys("ctrl-v");
+    let other = file(&mut ui, "Drawing 1.excalidraw");
+    assert_eq!(other["elements"].as_array().unwrap().len(), 3);
+    assert_eq!(other["files"], all["files"]);
+
+    // Large ones are made smaller, and picture files can be pasted as well.
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("photo.jpg");
+    image::DynamicImage::from(picture(4000, 1000, [90, 170, 120, 255])).to_rgb8().save(&path).unwrap();
+    ui.copy_item(ClipboardItem::new_string(format!("file://{}", path.to_string_lossy())));
+    ui.keys("ctrl-a delete ctrl-v");
+    let other = file(&mut ui, "Drawing 1.excalidraw");
+    let photo = &other["elements"][0];
+    assert!((photo["width"].as_f64().unwrap() / photo["height"].as_f64().unwrap() - 4.).abs() < 0.01);
+    let files: Vec<_> = other["files"].as_object().unwrap().values().collect();
+    assert_eq!((files.len(), files[0]["mimeType"].as_str()), (1, Some("image/jpeg")));
+    let data = files[0]["dataURL"].as_str().unwrap().split_once(',').unwrap().1;
+    let small = image::load_from_memory(&BASE64_STANDARD.decode(data).unwrap()).unwrap();
+    assert_eq!((small.width(), small.height()), (2000, 500));
+
+    // Turned, mirrored and cut ones, as Excalidraw makes them, read from a file and in a note.
+    let mut made = all.clone();
+    let id = first["fileId"].clone();
+    let one = |x: f64, w: f64, more: serde_json::Value| {
+        let mut e = serde_json::json!({ "id": format!("e{x}"), "type": "image", "x": x, "y": 0, "width": w, "height": 200, "fileId": id });
+        e.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        e
+    };
+    made["elements"] = serde_json::json!([
+        one(0., 320., serde_json::json!({ "angle": 0.5 })),
+        one(400., 320., serde_json::json!({ "scale": [-1, 1] })),
+        one(780., 160., serde_json::json!({ "crop": { "x": 0, "y": 0, "width": 160, "height": 200, "naturalWidth": 320, "naturalHeight": 200 } })),
+        one(1000., 100., serde_json::json!({ "fileId": "missing" })),
+    ]);
+    fs::write(dir.join("Made.excalidraw"), made.to_string()).unwrap();
+    fs::write(dir.join("Shown.md"), "Pictures:\n\n![[Made.excalidraw]]\n").unwrap();
+    ui.wait(2100);
+    ui.run(Cmd::OpenNote("Made.excalidraw".into()));
+    ui.wait(100);
+    ui.shot("dark-pictures-turned");
+    ui.run(Cmd::OpenNote("Shown.md".into()));
+    ui.wait(100);
+    ui.shot("dark-pictures-note");
 }

@@ -22,7 +22,7 @@ building it further. When something here stops being true, fix it in the same ch
 ## Commands
 
     cargo run --release -- sample-vault         # run on the sample notes; without a folder, reopens the last vault
-    cargo test                                  # everything: 28 unit tests and 34 UI tests
+    cargo test                                  # everything: 31 unit tests and 42 UI tests
     cargo test --lib                            # unit tests only, what GitHub runs
     mkdir -p /tmp/s && SHOTS=/tmp/s cargo test  # also saves screenshots: look at them after UI changes
     NOTES=<dir> SHOTS=<dir> cargo test --test ui renders_given_notes   # screenshots of your own notes
@@ -47,6 +47,8 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
 | `src/markdown.rs` | Line parser: source line to displayed text, styles, links, images, formulas |
 | `src/math.rs` | LaTeX formulas through RaTeX, painted as SVG |
 | `src/pdf.rs` | PDF files: the thread PDFium runs on, and `PdfView`, the column of pages |
+| `src/drawing.rs` | Drawings: the file format, shapes, hit tests, painting, previews in notes |
+| `src/board.rs` | `Board`, the view of a drawing: tools, mouse, typing, undo, panels |
 | `src/vault.rs` | Files, links, search, backlinks, attachments, renames, trash. No UI |
 | `src/settings.rs` | `Settings` (stored) and `OPTIONS` (what the settings window shows) |
 | `src/update.rs` | New versions: finding, checking and installing them. No UI |
@@ -147,6 +149,26 @@ Chosen widths are in the settings; `Workspace.shown` is what fits, so the note s
   drops strips that are far away. Hidden tabs keep none (`rest`).
 - Text is a list of `Glyph`s with places as fractions of the page, read for pages on screen only.
 - Tabs with a PDF are like those with a picture: their `Editor` is empty and must never be saved (`is_shown`).
+
+### Drawings
+
+- `.excalidraw` files, which excalidraw.com opens too. `Element` keeps fields it does not know in `rest`, and kinds it
+  cannot draw as `Kind::Other`, so nothing is lost when saving. A file that is not a drawing is `broken`: **never saved**.
+- `is_shown` is true for drawings, but unlike pictures and PDFs they are saved: ask `is_edited`. The tab's `Editor` is
+  empty; `Tab.drawing` has the content.
+- A change goes `begin`, change, `settle` (labels and attached arrows follow), `commit` (tidies references, makes an undo
+  step, emits `Changed`). While the mouse drags, `before` is what gets saved, and moves are worked out from it.
+- Two sides share one `History`, and `edited` passes the elements on with `Board::mirror`.
+- Colors are stored for a light page, as Excalidraw does; `drawing::color` swaps light and dark in the dark theme.
+- Sticky notes are rectangles without a line, marked in `customData` (`make_sticky`), as is their text. They keep their
+  colors in the dark theme, and `fit_sticky` picks the text size. Tab adds the next one.
+- The plus on each side of a shape (`Handle::Grow`): a click adds a connected shape (`grow`), dragging pulls out an arrow.
+- Pictures are inside the file (`Scene.files`), as Excalidraw does it, at most 2000 pixels wide or high. Unused ones stay in
+  memory for undo and are left out when saving. `Picture` decodes in the background; turned, mirrored and see-through
+  ones are painted from a copy (`copy_for`), since gpui paints them upright and solid only.
+- `text` has the line breaks from wrapping, `original_text` what was typed. gpui cannot turn glyphs, so text at an angle
+  is painted from the outlines of the bundled fonts (`letters`).
+- gpui 0.3.0 has no pen pressure on Linux. The pen is thinner where it is fast; pressures in files are used.
 
 ### Math
 
@@ -249,6 +271,8 @@ very large notes, memory with notes open.
   disk shows its new content when its tab is opened again. PDFium runs in our process: a file that crashes it takes
   the app along.
 - The picture view fits the window; it has no zoom.
+- Drawings: frames show as a dashed box and are kept. SVG pictures cannot be pasted, and pictures cannot be dropped in. No export, making groups, or search in them. The
+  `.excalidraw.md` files of the Obsidian plugin open as notes. Not tried with a real tablet, nor on excalidraw.com.
 - `\color` in formulas is ignored.
 - No plugins, sync, canvas, graph or mobile version.
 - Developed on Linux only. The macOS and Windows builds compile on GitHub, but nobody has reported running

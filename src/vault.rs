@@ -23,6 +23,8 @@ pub struct Vault {
     pub notes: BTreeMap<PathBuf, Note>,
     /// Non-Markdown files, kept for image embeds.
     pub files: Vec<PathBuf>,
+    /// When the drawings among them last changed.
+    pub drawings: BTreeMap<PathBuf, Option<SystemTime>>,
 }
 
 pub struct Mention {
@@ -50,14 +52,25 @@ pub fn is_pdf(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
-/// Whether `path` is a file other than a note that has a view of its own.
-pub fn is_shown(path: &Path) -> bool {
-    is_picture(path) || is_pdf(path)
+pub fn is_drawing(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(DRAWING))
 }
 
-/// What a file is called on screen. Notes go without their `.md`.
+pub const DRAWING: &str = "excalidraw";
+
+/// Whether what is in `path` can be edited here, and so has to be saved.
+pub fn is_edited(path: &Path) -> bool {
+    !is_shown(path) || is_drawing(path)
+}
+
+/// Whether `path` is a file other than a note that has a view of its own.
+pub fn is_shown(path: &Path) -> bool {
+    is_picture(path) || is_pdf(path) || is_drawing(path)
+}
+
+/// What a file is called on screen. Notes and drawings go without their ending.
 pub fn label(path: &Path) -> String {
-    if is_note(path) { stem(path) } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
+    if is_note(path) || is_drawing(path) { stem(path) } else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
 }
 
 pub fn stem(path: &Path) -> String {
@@ -149,6 +162,10 @@ impl Vault {
                     };
                     vault.notes.insert(rel, note);
                 } else {
+                    if is_drawing(&rel) {
+                        let modified = fs::metadata(entry.path()).and_then(|m| m.modified()).ok();
+                        vault.drawings.insert(rel.clone(), modified);
+                    }
                     vault.files.push(rel);
                 }
             }
@@ -193,12 +210,12 @@ impl Vault {
         relative.and_then(|path| self.resolve(&link_path(&path))).or_else(|| self.resolve(target)).or_else(|| self.resolve(name))
     }
 
-    /// The pictures and PDFs in the vault.
+    /// The pictures, PDFs and drawings in the vault.
     pub fn shown_files(&self) -> impl Iterator<Item = &PathBuf> {
         self.files.iter().filter(|path| is_shown(path))
     }
 
-    /// Whether `path` is a note, picture or PDF that is there to open.
+    /// Whether `path` is a note, picture, PDF or drawing that is there to open.
     pub fn can_open(&self, path: &Path) -> bool {
         self.notes.contains_key(path) || is_shown(path) && self.has_file(path)
     }
@@ -508,7 +525,7 @@ impl Vault {
                     address(&note_to, &to)
                 } else {
                     let taken = self.files.iter().any(|f| f != file && f.file_name() == to.file_name());
-                    if old.contains('/') || taken { link_path(&to) } else { label(&to) }
+                    if old.contains('/') || taken { link_path(&to) } else { to.file_name().unwrap_or_default().to_string_lossy().into_owned() }
                 };
                 if old != new && (link.wikilink || decode(old) != decode(&new)) {
                     out.push_str(&note.text[copied..link.address.start]);

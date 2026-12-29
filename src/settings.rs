@@ -69,6 +69,29 @@ impl Default for PdfPlace {
     }
 }
 
+/// What is behind a drawing.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Backdrop {
+    Blank,
+    Dots,
+    Lines,
+}
+
+/// Where someone was in a drawing: the middle of the view.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct DrawingPlace {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+impl Default for DrawingPlace {
+    fn default() -> Self {
+        DrawingPlace { x: 0., y: 0., zoom: 1. }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct OpenTab {
@@ -76,6 +99,7 @@ pub struct OpenTab {
     pub right: bool,
     pub text: TextPlace,
     pub pdf: Option<PdfPlace>,
+    pub drawing: Option<DrawingPlace>,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
 }
@@ -158,6 +182,11 @@ pub struct Settings {
     /// Unset, the vault decides.
     pub image_wikilinks: Option<bool>,
     pub daily_folder: String,
+    /// Whether new things in drawings look drawn by hand.
+    pub sketchy: bool,
+    pub backdrop: Backdrop,
+    /// Whether things in drawings keep to a grid.
+    pub grid: bool,
     /// Whether to look for new versions.
     pub updates: bool,
 
@@ -190,6 +219,9 @@ impl Default for Settings {
             image_format: ImageFormat::AsCopied,
             image_wikilinks: None,
             daily_folder: String::new(),
+            sketchy: true,
+            backdrop: Backdrop::Dots,
+            grid: false,
             updates: true,
             update_checked: 0,
             update_later: None,
@@ -283,6 +315,7 @@ fn index<T: PartialEq>(all: &[T], value: T) -> usize {
 }
 
 const OPEN_IN: [OpenIn; 3] = [OpenIn::Same, OpenIn::Editing, OpenIn::Reading];
+const BACKDROPS: [Backdrop; 3] = [Backdrop::Blank, Backdrop::Dots, Backdrop::Lines];
 const PLACES: [ImagePlace; 4] =
     [ImagePlace::Vault, ImagePlace::Folder, ImagePlace::BesideNote, ImagePlace::UnderNote];
 const NAMES: [ImageName; 2] = [ImageName::Date, ImageName::NoteAndDate];
@@ -342,6 +375,31 @@ pub const OPTIONS: &[Setting] = &[
         title: "Folder for daily notes",
         help: "Where today's note is created.",
         control: Control::Folder("Top of the vault", |s| s.daily_folder.clone(), |s, v| s.daily_folder = v),
+        shown: ALWAYS,
+    },
+    Setting {
+        section: "Drawings",
+        title: "Hand-drawn look",
+        help: "For what you draw next. Off, lines are straight and even.",
+        control: Control::Switch(|s| s.sketchy, |s, v| s.sketchy = v),
+        shown: ALWAYS,
+    },
+    Setting {
+        section: "Drawings",
+        title: "Page",
+        help: "",
+        control: Control::Choice(
+            &["Blank", "Dots", "Lines"],
+            |s| index(&BACKDROPS, s.backdrop),
+            |s, v| s.backdrop = BACKDROPS[v],
+        ),
+        shown: ALWAYS,
+    },
+    Setting {
+        section: "Drawings",
+        title: "Keep to a grid",
+        help: "Shapes move and grow in even steps.",
+        control: Control::Switch(|s| s.grid, |s, v| s.grid = v),
         shown: ALWAYS,
     },
     Setting {

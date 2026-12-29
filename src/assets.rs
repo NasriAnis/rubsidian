@@ -12,7 +12,8 @@ macro_rules! icons {
 }
 
 icons!(
-    "arrow-left", "arrow-right", "between-horizontal-start", "between-vertical-start", "book-open", "calendar-days", "check", "chevron-down",
+    "arrow-left", "arrow-right", "circle", "diamond", "eraser", "hand", "maximize", "mouse-pointer", "move-right", "redo", "shapes", "slash", "sticky-note", "type", "undo",
+    "between-horizontal-start", "between-vertical-start", "book-open", "calendar-days", "check", "chevron-down",
     "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "clipboard",
     "code", "columns-2", "copy", "download",
     "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
@@ -39,9 +40,14 @@ impl AssetSource for Assets {
     }
 }
 
+/// The fonts of text in drawings: written by hand, and that of the interface.
+pub const HAND: &[u8] = include_bytes!("../assets/fonts/PatrickHand-Regular.ttf");
+pub const SANS: &[u8] = include_bytes!("../assets/fonts/RubsidianSans-Regular.ttf");
+
 pub fn fonts() -> Vec<Cow<'static, [u8]>> {
     vec![
-        Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-Regular.ttf")),
+        Cow::Borrowed(SANS),
+        Cow::Borrowed(HAND),
         Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-SemiBold.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-Bold.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/RubsidianSans-Italic.ttf")),

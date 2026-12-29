@@ -2,6 +2,8 @@
 //! `Mode::Field` a single-line input used for titles, search and pickers.
 use crate::markdown::{self, Block, Context as LineContext, Kind, Marker, Target, flag};
 use crate::settings::TextPlace;
+use crate::drawing;
+use crate::vault::is_drawing;
 use crate::theme::{Theme, UI_FONT};
 use gpui::{prelude::*, *};
 use crate::ui::{Grab, bind};
@@ -1410,7 +1412,7 @@ impl Editor {
             for picture in &line.pictures {
                 let Some(column) = picture.column.filter(|c| *c < count) else { continue };
                 let Some(path) = self.image_path(&picture.target) else { continue };
-                let Some((w, _)) = image_size(&path) else { continue };
+                let Some((w, _)) = shown_size(&path) else { continue };
                 let want = picture.size.map_or(w, |(w, _)| w);
                 natural[column] = natural[column].max(px(want));
                 least[column] = least[column].max(px(want.min(64.)));
@@ -1566,7 +1568,7 @@ impl Editor {
                     let mut placed = false;
                     for picture in pics {
                         let Some(path) = self.image_path(&picture.target) else { continue };
-                        let Some((w, h)) = image_size(&path) else { continue };
+                        let Some((w, h)) = shown_size(&path) else { continue };
                         let shown = match picture.size {
                             Some((w, Some(h))) => size(px(w), px(h)),
                             Some((want, None)) => size(px(want), px(want * h / w)),
@@ -1603,7 +1605,7 @@ impl Editor {
                 let mut tallest = px(0.);
                 for picture in &row.line.pictures {
                     let Some(path) = self.image_path(&picture.target) else { continue };
-                    let Some((w, h)) = image_size(&path) else { continue };
+                    let Some((w, h)) = shown_size(&path) else { continue };
                     let shown = match picture.size {
                         Some((w, Some(h))) => size(px(w), px(h)),
                         Some((want, None)) => size(px(want), px(want * h / w)),
@@ -1684,6 +1686,11 @@ impl Editor {
     }
 }
 
+/// Size of an image or drawing in a note.
+fn shown_size(path: &Path) -> Option<(f32, f32)> {
+    if is_drawing(path) { drawing::preview(path).map(|preview| preview.size()) } else { image_size(path) }
+}
+
 /// Size of an image as it is shown, going by its content rather than its name.
 pub(crate) fn image_size(path: &Path) -> Option<(f32, f32)> {
     use image::ImageDecoder;
@@ -1711,7 +1718,7 @@ fn copied_images(text: &str) -> Option<Vec<Attachment>> {
 }
 
 /// The images on the clipboard, in a format notes can show.
-fn pasted_images(item: &ClipboardItem) -> Option<Vec<Attachment>> {
+pub(crate) fn pasted_images(item: &ClipboardItem) -> Option<Vec<Attachment>> {
     let mut found = Vec::new();
     for entry in item.entries() {
         match entry {
@@ -2108,7 +2115,10 @@ impl Element for Surface {
             let mut images = Vec::new();
             for i in visible.clone() {
                 for (path, at) in &editor.rows[i].images {
-                    let element = img(path.clone()).w(at.size.width).h(at.size.height).rounded_md().into_any_element();
+                    let element = match is_drawing(path) {
+                        true => div().w(at.size.width).h(at.size.height).child(drawing::embed(path)).into_any_element(),
+                        false => img(path.clone()).w(at.size.width).h(at.size.height).rounded_md().into_any_element(),
+                    };
                     images.push((element, bounds.origin + point(px(0.), editor.tops[i]) + at.origin, at.size));
                 }
             }

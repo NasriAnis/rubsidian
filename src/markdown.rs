@@ -344,10 +344,10 @@ pub fn continuation(line: &str) -> Option<(String, bool)> {
     Some((line[..line.len() - quote.len()].to_string(), quote.is_empty()))
 }
 
-/// Whether a link target is an image file of the vault.
+/// Whether a link target is an image or drawing of the vault.
 fn is_picture(target: &str) -> bool {
     let ext = target.rsplit('.').next().unwrap_or("").to_lowercase();
-    !target.contains("://") && crate::vault::PICTURES.contains(&ext.as_str())
+    !target.contains("://") && (crate::vault::PICTURES.contains(&ext.as_str()) || ext == crate::vault::DRAWING)
 }
 
 /// An `![[embed]]` or `![label](address)`.
