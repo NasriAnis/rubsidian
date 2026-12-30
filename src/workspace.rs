@@ -1,14 +1,17 @@
 //! The window: ribbon, sidebars, tabs, and everything that happens between them.
 use crate::board::{self, Board};
-use crate::editor::{Attachment, Editor, Event, Links, Mode, Op, TableOp, image_size, popup_shadow};
+use crate::editor::{Attachment, Complete, Edit, Editor, Event, Links, Mode, Move, Op, TableOp, image_size, popup_shadow};
+use crate::keys::{self, COMMANDS, Found, Keymap, Press, Row};
 use crate::markdown::{self, Target};
 pub use crate::settings::{OpenTab, Session, Settings};
-use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, LeftPane, OPTIONS, OpenIn, RightPane, valid_folder};
+use crate::settings::{Control, ImageFormat as SaveAs, ImageName, ImagePlace, LeftPane, NotePlace, OPTIONS, OpenIn, RightPane, SHORTCUTS, SearchIn, VIM, valid_folder};
+use crate::tags;
 use crate::theme::{Theme, UI_FONT};
-use crate::ui::{Grab, Label, bind, icon, scrollbar, tip};
+use crate::ui::{Grab, Label, bind, icon, scrollbar, tip, try_bind};
+use crate::vim::{Act, FileAct, Motion, Operator, Place, Scroll, Shared};
 use crate::pdf::{self, PdfView};
 use crate::update::{Next, Progress, Release, Updater, Version};
-use crate::vault::{self, Mention, Note, Vault, is_drawing, is_edited, is_note, is_pdf, is_picture, is_shown, label, stem};
+use crate::vault::{self, Mention, Note, Tag, Vault, is_drawing, is_edited, is_note, is_pdf, is_picture, is_shown, label, stem};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +46,23 @@ pub enum Cmd {
     Split,
     /// Moves to the other side of a split.
     OtherSide,
+    /// Moves to the sidebar or side next to this one.
+    GoLeft,
+    GoRight,
+    GoToFiles,
+    GoToTags,
+    GoToBacklinks,
+    GoToOutline,
+    /// Opens the bar that looks for text in the open note.
+    Find,
+    Replace,
+    /// Lists the tags for a note to have.
+    TagNote(PathBuf),
+    TagCurrent,
+    /// Gives a note a tag, or takes it away.
+    ToggleTag(PathBuf, String),
+    /// Shows the notes with a tag. With `true`, of those shown already.
+    ChooseTag(String, bool),
     /// Hands a file to the system's own program for it.
     OpenOutside(PathBuf),
     OpenVault,
@@ -62,17 +82,27 @@ pub enum Cmd {
     Draw(board::Op),
     ToggleTheme,
     ToggleImageLinks,
+    ToggleVim,
     DailyNote,
     Rename(PathBuf),
     RenameCurrent,
     Delete(PathBuf),
     DeleteCurrent,
     CopyLink(PathBuf),
+    CopyLinkCurrent,
     CollapseAll,
     Save,
     Settings,
     /// Gives an entry of `OPTIONS` a value.
     Set(usize, usize),
+    /// Waits for new keys for a line of the settings.
+    Record(Row),
+    /// Yes, take the keys away from what has them now.
+    TakeKeys,
+    KeepKeys,
+    /// Gives it its usual keys again.
+    ResetKeys(Row),
+    ResetAllKeys,
     CheckForUpdates,
     /// Installs the new version on offer.
     Update,
@@ -90,67 +120,28 @@ pub enum Cmd {
 #[action(namespace = rubsidian, no_json)]
 pub struct Run(pub Cmd);
 
-const KEYS: &[(&str, Cmd)] = &[
-    ("secondary-n", Cmd::NewNote),
-    ("secondary-t", Cmd::NewTab),
-    ("secondary-w", Cmd::CloseTab),
-    ("ctrl-tab", Cmd::NextTab),
-    ("ctrl-shift-tab", Cmd::PreviousTab),
-    ("alt-left", Cmd::Back),
-    ("alt-right", Cmd::Forward),
-    ("secondary-\\", Cmd::Split),
-    ("f6", Cmd::OtherSide),
-    ("secondary-o", Cmd::QuickOpen),
-    ("secondary-shift-o", Cmd::SwitchVault),
-    ("secondary-p", Cmd::Palette),
-    ("secondary-shift-f", Cmd::SearchVault),
-    ("secondary-e", Cmd::ToggleReading),
-    ("secondary-s", Cmd::Save),
-    ("f2", Cmd::RenameCurrent),
-    ("secondary-,", Cmd::Settings),
-    ("escape", Cmd::Dismiss),
-];
-
-/// What the command palette offers.
-const COMMANDS: &[(&str, Cmd)] = &[
-    ("Create a note", Cmd::NewNote),
-    ("Create a drawing", Cmd::NewDrawingHere),
-    ("Open a note", Cmd::QuickOpen),
-    ("Open today's daily note", Cmd::DailyNote),
-    ("Search all notes", Cmd::SearchVault),
-    ("Switch between editing and reading", Cmd::ToggleReading),
-    ("Switch between light and dark", Cmd::ToggleTheme),
-    ("Switch image links between wikilinks and Markdown", Cmd::ToggleImageLinks),
-    ("Show or hide the left sidebar", Cmd::ToggleLeft),
-    ("Show or hide the right sidebar", Cmd::ToggleRight),
-    ("Go back", Cmd::Back),
-    ("Go forward", Cmd::Forward),
-    ("Open a new tab", Cmd::NewTab),
-    ("Close this tab", Cmd::CloseTab),
-    ("Open this to the side", Cmd::Split),
-    ("Go to the other side", Cmd::OtherSide),
-    ("Rename this note", Cmd::RenameCurrent),
-    ("Delete this note", Cmd::DeleteCurrent),
-    ("Collapse all folders", Cmd::CollapseAll),
-    ("Switch to another vault", Cmd::SwitchVault),
-    ("Open a folder as a vault", Cmd::OpenVault),
-    ("Open settings", Cmd::Settings),
-    ("Check for a new version", Cmd::CheckForUpdates),
-    ("Insert a table", Cmd::Editor(Op::InsertTable)),
-];
-
-pub fn bind_keys(cx: &mut App) {
-    let keys: Vec<_> = KEYS.iter().map(|(key, cmd)| bind(key, Run(cmd.clone()), "Workspace", cx)).collect();
-    cx.bind_keys(keys);
+pub fn bind_keys(settings: &Settings, cx: &mut App) {
+    let mut bound = vec![bind("escape", Run(Cmd::Dismiss), "Workspace", cx)];
+    for row in keys::shortcuts() {
+        let Row::Shortcut(i) = row else { continue };
+        for key in row.keys(settings) {
+            // What works on text goes to the text that has the focus.
+            bound.extend(match &COMMANDS[i].cmd {
+                Cmd::Editor(op) => try_bind(&key, Edit(*op), "Editor", cx),
+                cmd => try_bind(&key, Run(cmd.clone()), "Workspace", cx),
+            });
+        }
+    }
+    cx.bind_keys(bound);
 }
 
-fn shortcut(cmd: &Cmd) -> Option<String> {
-    let (key, _) = KEYS.iter().find(|(_, c)| c == cmd)?;
-    let parts = key.split('-').map(|part| match part {
-        "secondary" => if cfg!(target_os = "macos") { "Cmd".into() } else { "Ctrl".into() },
-        part => part[..1].to_uppercase() + &part[1..],
-    });
-    Some(parts.collect::<Vec<String>>().join("+"))
+/// Makes the shortcuts those of the settings.
+fn rebind(settings: &Settings, cx: &mut App) {
+    cx.clear_key_bindings();
+    crate::editor::bind_keys(cx);
+    pdf::bind_keys(cx);
+    board::bind_keys(cx);
+    bind_keys(settings, cx);
 }
 
 struct Tab {
@@ -185,13 +176,28 @@ struct PickItem {
     label: String,
     detail: String,
     cmd: Cmd,
+    /// For what can be on or off.
+    on: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Pick {
     File,
     Command,
     Vault,
+    /// The tags of a note.
+    Tags(PathBuf),
+}
+
+/// The bar for finding and replacing in a note.
+struct FindBar {
+    /// The tab it is about.
+    tab: usize,
+    query: Entity<Editor>,
+    new: Entity<Editor>,
+    /// Whether the line for replacing shows.
+    replacing: bool,
+    _subscriptions: [Subscription; 2],
 }
 
 struct Picker {
@@ -209,6 +215,67 @@ struct Panel {
     /// Text fields, by index in `OPTIONS`.
     fields: Vec<(usize, Entity<Editor>, Subscription)>,
     scroll: ScrollHandle,
+    /// Narrows down the lists of keys.
+    filter: Entity<Editor>,
+    _filtering: Subscription,
+    /// The line that keys act on, once they are used.
+    cursor: Option<usize>,
+    recording: Option<Recording>,
+}
+
+/// What the searches can look at.
+const SEARCH_IN: [(SearchIn, &str, &str); 3] = [
+    (SearchIn::Both, "Names and text", "Search names and text"),
+    (SearchIn::Names, "Names", "Search only the names of notes"),
+    (SearchIn::Text, "Text", "Search only the text of notes"),
+];
+
+/// Room for the question whether to take keys from something else, at most.
+const QUESTION: f32 = 150.;
+
+/// New keys being pressed for a line of the settings.
+struct Recording {
+    row: Row,
+    keys: Vec<String>,
+    /// Takes the keys when no more come.
+    done: Option<Task<()>>,
+    asks: Option<Taken>,
+}
+
+/// Keys that something else has, which are only taken from it after a yes.
+struct Taken {
+    keys: Vec<String>,
+    /// What would lose them.
+    from: Vec<&'static str>,
+}
+
+/// What a section of the settings shows, from top to bottom.
+#[derive(Clone, Copy)]
+enum Item {
+    Heading(&'static str),
+    Option(usize),
+    Keys(Row),
+    ResetAll,
+}
+
+/// A list in a sidebar that has the keyboard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pane {
+    Files,
+    Results,
+    /// The tags, and after them the notes that have the chosen ones.
+    Tags,
+    Backlinks,
+    Outline,
+}
+
+/// The line for commands and searching at the bottom of a note.
+struct Prompt {
+    kind: char,
+    input: Entity<Editor>,
+    /// Where the cursor was before.
+    from: usize,
+    _subscription: Subscription,
 }
 
 /// Icon, label and command of each entry.
@@ -232,6 +299,8 @@ struct DraggedPath(PathBuf);
 enum DraggedEdge {
     Left,
     Right,
+    /// Between the tags and the notes that have them.
+    Tags,
     /// Between the two sides of a split.
     Middle,
 }
@@ -292,10 +361,24 @@ pub struct Workspace {
     shown: (f32, f32),
     /// Where the space for notes starts and how wide it is.
     middle: (f32, f32),
-    side_scroll: [ScrollHandle; 2],
-    grabs: [Grab; 3],
+    side_scroll: [ScrollHandle; 3],
+    outline_scroll: ScrollHandle,
+    tag_scroll: [ScrollHandle; 2],
+    grabs: [Grab; 6],
     search: Entity<Editor>,
     results: Vec<Mention>,
+    /// All tags of the vault, those chosen, and the notes that have all of the chosen ones.
+    tags: Vec<Tag>,
+    chosen_tags: Vec<String>,
+    tagged: Vec<PathBuf>,
+    /// Searches those notes, and what it found.
+    tag_search: Entity<Editor>,
+    tag_hits: Vec<Mention>,
+    /// The tags of the open note. Only kept up while the tags show.
+    own_tags: Vec<String>,
+    find: Option<FindBar>,
+    /// What was looked for last.
+    last_find: String,
     backlinks: Vec<Mention>,
     outline: Vec<(usize, usize, String)>,
     stats: (usize, usize),
@@ -305,6 +388,16 @@ pub struct Workspace {
     panel: Option<Panel>,
     menu: Option<Menu>,
     renaming: Option<Renaming>,
+    /// The list that has the keyboard, as long as `focus` is focused, and the line in it.
+    pane: Option<Pane>,
+    pane_at: usize,
+    keymap: Keymap,
+    /// Vim keys pressed so far, and the number before them.
+    pressed: Vec<String>,
+    count: Option<usize>,
+    /// All of the unfinished command, to show.
+    shown_keys: String,
+    prompt: Option<Prompt>,
     toast: Option<SharedString>,
     toast_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
@@ -335,7 +428,29 @@ impl Workspace {
             field.placeholder = "Search all notes".into();
             field
         });
+        let tag_search = cx.new(|cx| {
+            let mut field = Editor::new(Mode::Field, "", window, cx);
+            field.placeholder = "Search these notes".into();
+            field
+        });
         let subscriptions = vec![
+            cx.subscribe_in(&tag_search, window, |this, _, event, window, cx| match event {
+                Event::Changed => {
+                    this.side_scroll[2].set_offset(point(px(0.), px(0.)));
+                    this.refresh_tags(cx);
+                    cx.notify();
+                }
+                Event::Submit | Event::Next if this.pane_len(Pane::Tags, cx) > this.tags.len() => {
+                    let first = this.tags.len();
+                    this.enter_pane(Pane::Tags, window, cx);
+                    this.pane_go(first, cx);
+                    if matches!(event, Event::Submit) {
+                        this.pane_act(Pane::Tags, Act::Follow { new_tab: false }, None, window, cx);
+                    }
+                }
+                Event::Cancel => this.focus_active(window, cx),
+                _ => {}
+            }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 Event::Changed => this.refresh_search(cx),
                 Event::Submit => {
@@ -345,6 +460,7 @@ impl Workspace {
                     }
                 }
                 Event::Cancel => this.focus_active(window, cx),
+                Event::Next if !this.results.is_empty() => this.enter_pane(Pane::Results, window, cx),
                 _ => {}
             }),
             cx.on_app_quit(|this, cx| {
@@ -360,6 +476,17 @@ impl Workspace {
                 this.settings.window = Some((bounds.size.width.into(), bounds.size.height.into(), full));
             }),
         ];
+        rebind(&settings, cx);
+        // Before anything else gets a key, see `key`.
+        let (this, own) = (cx.weak_entity(), window.window_handle());
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let used = window.window_handle() == own
+                && this.update(cx, |this, cx| this.key(&event.keystroke, window, cx)).unwrap_or(false);
+            if used {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         // When the desktop closes the window, this view is gone before the app quits.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -420,9 +547,19 @@ impl Workspace {
             shown: (settings.left, settings.right),
             middle: (0., 1.),
             side_scroll: Default::default(),
+            outline_scroll: ScrollHandle::new(),
+            tag_scroll: Default::default(),
             grabs: Default::default(),
             search,
             results: vec![],
+            tags: vec![],
+            chosen_tags: vec![],
+            tagged: vec![],
+            tag_search,
+            tag_hits: vec![],
+            own_tags: vec![],
+            find: None,
+            last_find: String::new(),
             backlinks: vec![],
             outline: vec![],
             stats: (0, 0),
@@ -431,6 +568,13 @@ impl Workspace {
             panel: None,
             menu: None,
             renaming: None,
+            pane: None,
+            pane_at: 0,
+            keymap: Keymap::new(&settings),
+            pressed: vec![],
+            count: None,
+            shown_keys: String::new(),
+            prompt: None,
             toast: None,
             toast_task: None,
             save_task: None,
@@ -504,6 +648,7 @@ impl Workspace {
             left: self.left,
             right: self.right,
             expanded,
+            settings: self.settings.here.clone(),
         }
     }
 
@@ -555,6 +700,7 @@ impl Workspace {
         if self.has_vault() {
             self.remember(cx);
         }
+        self.settings.here = session.as_ref().map(|session| session.settings.clone()).unwrap_or_default();
         self.tabs.clear();
         self.active = 0;
         self.beside = None;
@@ -585,6 +731,7 @@ impl Workspace {
             tab.body.update(cx, |body, cx| body.refresh(cx));
         }
         self.refresh_search(cx);
+        self.refresh_tags(cx);
         self.refresh_note(cx);
     }
 
@@ -615,7 +762,7 @@ impl Workspace {
 
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().to_string();
-        self.results = self.vault().search(&query, 200);
+        self.results = self.vault().search_among(&query, self.settings.search_in[0], 200, |_| true);
         cx.notify();
     }
 
@@ -637,6 +784,7 @@ impl Workspace {
         let text = self.tabs.get(self.active).map(|t| t.body.read(cx).text()).unwrap_or("");
         self.outline = markdown::headings(text);
         self.stats = (text.split_whitespace().count(), text.chars().count());
+        self.own_tags = if self.left == Some(LeftPane::Tags) { tags::tags(text) } else { vec![] };
         cx.notify();
     }
 
@@ -905,9 +1053,33 @@ impl Workspace {
         self.current_path()
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// The texts of all tabs, for tests.
     pub fn texts(&self, cx: &App) -> Vec<String> {
         self.tabs.iter().map(|t| t.body.read(cx).text().to_string()).collect()
+    }
+
+    /// Which place the find bar shows and how many there are, for tests.
+    pub fn found(&self, cx: &App) -> (usize, usize) {
+        self.find_body().map_or((0, 0), |body| body.read(cx).found())
+    }
+
+    /// What searching all notes found, for tests.
+    pub fn results(&self) -> &[Mention] {
+        &self.results
+    }
+
+    /// What searching the notes with the chosen tags found, for tests.
+    pub fn tag_hits(&self) -> &[Mention] {
+        &self.tag_hits
+    }
+
+    /// The notes with the chosen tags, for tests.
+    pub fn tagged(&self) -> &[PathBuf] {
+        &self.tagged
     }
 
     /// Where in its text each tab is scrolled to, for tests.
@@ -1082,8 +1254,20 @@ impl Workspace {
                 vault.resolve_from(&here, name).is_some() || vault.split_address(&here, name).is_some()
             }),
             image: Box::new(move |name| image.borrow().resolve_file(&also_here.borrow(), name)),
-            complete: Box::new(move |query| {
+            complete: Box::new(move |query, kind| {
                 let vault = complete.borrow();
+                if kind == Complete::Tag {
+                    let tags = vault.tags().into_iter().map(|tag| tag.name);
+                    let mut found: Vec<_> = tags.filter_map(|name| Some((-vault::fuzzy(query, &name)?, name))).collect();
+                    found.sort();
+                    return found.into_iter().take(8).map(|(_, name)| name).collect();
+                }
+                if kind == Complete::Picture {
+                    let files = vault.shown_files().filter(|path| !vault::is_pdf(path));
+                    let mut found: Vec<_> = files.filter_map(|p| Some((-vault::fuzzy(query, &label(p))?, p))).collect();
+                    found.sort();
+                    return found.into_iter().take(8).map(|(_, p)| vault.file_text(p)).collect();
+                }
                 let mut found: Vec<_> = vault
                     .notes
                     .keys()
@@ -1094,6 +1278,7 @@ impl Workspace {
             }),
         };
         let zoom = self.zoom();
+        let vim = self.settings.clone();
         let draws = path.as_deref().is_some_and(is_drawing);
         let drawing = draws.then(|| {
             let settings = self.settings.clone();
@@ -1107,6 +1292,7 @@ impl Workspace {
             let mut body = Editor::new(Mode::Document, if draws { "" } else { &text }, window, cx);
             body.links = Some(Rc::new(links));
             body.zoom = zoom;
+            body.vim_setup(vim.vim, vim.vim_clipboard, &vim.vim_escape, cx);
             body
         });
         let (saved, crlf, dirty) = match twin {
@@ -1259,6 +1445,7 @@ impl Workspace {
                 pdf.update(cx, |pdf, cx| pdf.rest(cx));
             }
         }
+        self.move_find(cx);
         self.menu = None;
         if let Some(path) = self.current_path() {
             let mut opened = false;
@@ -1278,6 +1465,8 @@ impl Workspace {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane = None;
+        self.prompt = None;
         match self.tabs.get(self.active).filter(|t| t.path.as_deref().is_some_and(is_note)) {
             Some(tab) => window.focus(&tab.body.read(cx).focus.clone(), cx),
             None => match self.open_pdf() {
@@ -1316,9 +1505,14 @@ impl Workspace {
                 }
             }
             Target::Tag(tag) => {
-                self.show_left(LeftPane::Search, cx);
-                self.search.update(cx, |search, cx| search.set_text(&tag, cx));
-                self.refresh_search(cx);
+                // It may have been typed just now.
+                self.save(self.active, cx);
+                self.show_left(LeftPane::Tags, cx);
+                self.tag_search.update(cx, |search, cx| search.set_text("", cx));
+                self.chosen_tags = vec![tag.trim_start_matches('#').to_string()];
+                self.refresh_tags(cx);
+                self.show_tag();
+                cx.notify();
             }
             Target::File(file) => {
                 if let Ok(path) = file.strip_prefix(&self.vault().root) {
@@ -1350,7 +1544,7 @@ impl Workspace {
                             self.tabs[self.active].body.update(cx, |body, cx| body.jump_to_line(line, cx));
                         }
                     }
-                    None => self.create_named(note, new_tab, window, cx),
+                    None => self.create_named(&self.placed(note), new_tab, window, cx),
                 }
             }
         }
@@ -1408,6 +1602,24 @@ impl Workspace {
     }
 
     /// Creates (or opens) a note called `name`, which may include folders.
+    /// The folder for new notes, if the settings or the vault say where. Otherwise unnamed ones go
+    /// next to the open note, and others to the top of the vault.
+    fn note_folder(&self) -> Option<PathBuf> {
+        let open = self.current_path().unwrap_or_default();
+        match self.settings.here.note_place {
+            NotePlace::Vault => self.vault().new_note_folder(&open),
+            NotePlace::Top => Some(PathBuf::new()),
+            NotePlace::BesideNote => Some(open.parent().unwrap_or(Path::new("")).to_path_buf()),
+            NotePlace::Folder => Some(PathBuf::from(&self.settings.here.note_folder)),
+        }
+    }
+
+    /// The name of a new note with the folder it belongs in, unless it names one itself.
+    fn placed(&self, name: &str) -> String {
+        let folder = self.note_folder().filter(|folder| !folder.as_os_str().is_empty() && !name.contains('/'));
+        folder.map_or(name.to_string(), |folder| format!("{}/{}", folder.to_string_lossy().replace('\\', "/"), name.trim()))
+    }
+
     fn create_named(&mut self, name: &str, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         let name = name.trim().trim_end_matches(".md");
         if !name.split('/').all(vault::valid_name) {
@@ -1432,6 +1644,7 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(self.active) {
             tab.body.update(cx, |body, cx| {
                 body.reading = false;
+                body.vim_start_insert(cx);
                 cx.notify();
             });
         }
@@ -1544,7 +1757,7 @@ impl Workspace {
             let vault = Arc::make_mut(&mut *vault);
             match drawing {
                 true => vault.drawings.insert(path, modified).is_some(),
-                false => vault.notes.insert(path, Note { modified, text: out.into() }).is_some(),
+                false => vault.notes.insert(path, Note::new(modified, out.into())).is_some(),
             }
         };
         if drawing {
@@ -1553,6 +1766,7 @@ impl Workspace {
                 tab.body.update(cx, |body, cx| body.refresh(cx));
             }
         }
+        self.refresh_tags(cx);
         if let Some(copy) = conflict {
             self.say(format!("This {} changed on disk. The other version is in “{}”", if drawing { "drawing" } else { "note" }, stem(&copy)), cx);
         }
@@ -1737,7 +1951,914 @@ impl Workspace {
     fn show_left(&mut self, pane: LeftPane, cx: &mut Context<Self>) {
         self.left = Some(pane);
         self.last_left = pane;
+        self.refresh_text(cx);
+    }
+
+    // ---- keys -------------------------------------------------------------
+
+    /// Every key arrives here first. Says whether it was used; otherwise it goes on as usual, to
+    /// the shortcuts and to the text that has the focus.
+    fn key(&mut self, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(name) = keys::vim_name(stroke) else { return false };
+        if self.panel.as_ref().is_some_and(|panel| panel.recording.is_some()) {
+            self.record(stroke, name, window, cx);
+            return true;
+        }
+        if self.menu.is_some() || self.prompt.is_some() {
+            return false;
+        }
+        let vim = self.settings.vim;
+        if let Some(picker) = &self.picker {
+            // The arrows, for hands that stay where they are.
+            let key = match name.as_str() {
+                "ctrl-j" | "ctrl-n" if vim => Op::Go(Move::Down),
+                "ctrl-k" | "ctrl-p" if vim => Op::Go(Move::Up),
+                _ => return false,
+            };
+            window.focus(&picker.query.read(cx).focus.clone(), cx);
+            window.dispatch_action(Box::new(Edit(key)), cx);
+            return true;
+        }
+        // Tab goes through what the searches look at.
+        if let "tab" | "shift-tab" = name.as_str()
+            && let Some(slot) = [&self.search, &self.tag_search].iter().position(|field| field.read(cx).focus.is_focused(window))
+        {
+            let at = SEARCH_IN.iter().position(|(what, ..)| *what == self.settings.search_in[slot]).unwrap_or(0);
+            let by = if name == "tab" { 1 } else { SEARCH_IN.len() - 1 };
+            self.look_in(slot, SEARCH_IN[(at + by) % SEARCH_IN.len()].0, cx);
+            return true;
+        }
+        if let Some(find) = &self.find {
+            let focused = |field: &Entity<Editor>| field.read(cx).focus.is_focused(window);
+            let (in_query, in_new) = (focused(&find.query), focused(&find.new));
+            match name.as_str() {
+                "shift-enter" if in_query || in_new => self.find_step(false, cx),
+                "tab" | "shift-tab" if in_query && find.replacing => window.focus(&find.new.read(cx).focus.clone(), cx),
+                "tab" | "shift-tab" if in_new => window.focus(&find.query.read(cx).focus.clone(), cx),
+                "ctrl-enter" | "cmd-enter" if in_new => self.replace_found(true, cx),
+                _ if in_query || in_new => return false,
+                _ => {}
+            }
+            if in_query || in_new {
+                return true;
+            }
+        }
+        let here = self.focus.is_focused(window);
+        if self.panel.is_some() {
+            return here && self.panel_key(&name, window, cx);
+        }
+        let tab = self.tabs.get(self.active);
+        let body = tab.map(|tab| tab.body.clone()).filter(|body| body.read(cx).focus.is_focused(window));
+        let pane = self.pane.filter(|_| here);
+        if !vim {
+            let arrows = ["up", "down", "left", "right", "enter", "escape", "home", "end", "pageup", "pagedown"];
+            if pane.is_none() || !arrows.contains(&name.as_str()) {
+                return false;
+            }
+        }
+        let used = match &body {
+            Some(body) if body.read(cx).vim_typing() => {
+                return body.update(cx, |body, cx| body.vim_insert_key(&name, window, cx)) && { cx.notify(); true };
+            }
+            Some(body) if name != "escape" && body.read(cx).vim_waits() => {
+                self.shown_keys += &name;
+                let c = if name == "space" { Some(' ') } else { keys::typed(stroke) };
+                body.update(cx, |body, cx| body.vim_char(c, window, cx));
+                true
+            }
+            _ => self.vim_key(name, pane, body.as_ref(), window, cx),
+        };
+        let waits = body.is_some_and(|body| body.read(cx).vim_pending());
+        if self.pressed.is_empty() && self.count.is_none() && !waits {
+            self.shown_keys.clear();
+        }
         cx.notify();
+        used
+    }
+
+    fn vim_key(
+        &mut self,
+        name: String,
+        pane: Option<Pane>,
+        body: Option<&Entity<Editor>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pdf = self.open_pdf().filter(|pdf| pdf.read(cx).focus.is_focused(window)).cloned();
+        let board = self.open_drawing().filter(|board| board.read(cx).focus.is_focused(window));
+        let here = self.focus.is_focused(window);
+        if body.is_none() && pdf.is_none() && board.is_none() && !here {
+            return false; // Some text field.
+        }
+        if let Some(board) = board {
+            // A drawing has keys of its own; what gets one out of it works all the same.
+            let out = name == ":" || name.starts_with("ctrl-") || !self.pressed.is_empty();
+            if board.read(cx).is_typing() || !out {
+                return false;
+            }
+        }
+        if name == "escape" {
+            let waiting = !self.pressed.is_empty() | self.count.take().is_some();
+            self.pressed.clear();
+            if let Some(body) = body {
+                return body.update(cx, |body, cx| body.vim_escape(cx)) || waiting;
+            }
+            if pane.is_some() && !waiting {
+                self.focus_active(window, cx);
+                return true;
+            }
+            return waiting;
+        }
+        self.shown_keys += &keys::shown(&name);
+        if self.pressed.is_empty()
+            && let Ok(digit) = name.parse::<usize>()
+            && (digit > 0 || self.count.is_some())
+        {
+            self.count = Some((self.count.unwrap_or(0) * 10 + digit).min(9999));
+            return true;
+        }
+        self.pressed.push(name);
+        let found = self.keymap.find(&self.pressed, pane == Some(Pane::Files));
+        let press = match found {
+            Found::More => return true,
+            Found::Press(press) => press,
+            Found::Nothing => {
+                let pressed = std::mem::take(&mut self.pressed);
+                self.count = None;
+                // Shortcuts still work, but nothing gets typed or removed.
+                let edits = ["enter", "tab", "space", "backspace", "delete"];
+                let last = pressed[0].rsplit('-').next().unwrap_or_default();
+                let free = pressed.len() == 1 && pressed[0].chars().count() > 1;
+                let safe = pressed[0].starts_with("ctrl-") || pressed[0].starts_with("cmd-") || !edits.contains(&last);
+                return !(free && safe);
+            }
+        };
+        self.pressed.clear();
+        let count = self.count.take();
+        match press {
+            Press::Cmd(cmd) => {
+                if let Some(body) = body {
+                    body.update(cx, |body, _| body.vim_cancel());
+                }
+                self.run(cmd, window, cx);
+            }
+            Press::Act(Act::Prompt(':')) => self.open_prompt(':', window, cx),
+            Press::Act(act) => {
+                if let Some(body) = body {
+                    match act {
+                        Act::Prompt(kind) => self.open_prompt(kind, window, cx),
+                        _ => body.clone().update(cx, |body, cx| body.vim_act(act, count, window, cx)),
+                    }
+                } else if let Some(pdf) = pdf {
+                    pdf.update(cx, |pdf, cx| match pdf_op(act) {
+                        _ if act == Act::Motion(Motion::Bottom) && count.is_some() => pdf.go_to(count.unwrap().max(1) - 1, cx),
+                        Some(op) => (0..count.unwrap_or(1).min(100)).for_each(|_| pdf.perform(op, cx)),
+                        None => {}
+                    });
+                } else if let Some(pane) = pane {
+                    self.pane_act(pane, act, count, window, cx);
+                } else {
+                    // A drawing or a picture: keys may still mean something there.
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // ---- finding in a note ------------------------------------------------
+
+    fn open_find(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.path.as_deref().is_some_and(is_note)) else {
+            return self.say("This only works in notes", cx);
+        };
+        let (id, body) = (tab.id, tab.body.clone());
+        let replacing = replacing && !body.read(cx).reading;
+        // A selection within one line is what to look for.
+        let selected = body.read(cx).selection().filter(|text| !text.is_empty() && !text.contains('\n')).map(str::to_string);
+        let again = self.find.as_ref().is_some_and(|find| find.tab == id);
+        let text = match &self.find {
+            Some(find) if again && !body.read(cx).focus.is_focused(window) => find.query.read(cx).text().to_string(),
+            _ => selected.unwrap_or(self.last_find.clone()),
+        };
+        if !again {
+            let field = |hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut field = Editor::new(Mode::Field, "", window, cx);
+                    field.placeholder = hint.into();
+                    field
+                })
+            };
+            let (query, new) = (field("Find", window, cx), field("Replace with", window, cx));
+            let subscriptions = [
+                cx.subscribe_in(&query, window, |this, query, event, window, cx| match event {
+                    Event::Changed => {
+                        this.last_find = query.read(cx).text().to_string();
+                        if let Some(body) = this.find_body() {
+                            body.update(cx, |body, cx| body.find(&this.last_find, cx));
+                        }
+                        cx.notify();
+                    }
+                    Event::Submit | Event::Next => this.find_step(true, cx),
+                    Event::Previous => this.find_step(false, cx),
+                    Event::Cancel => this.close_find(window, cx),
+                    _ => {}
+                }),
+                cx.subscribe_in(&new, window, |this, _, event, window, cx| match event {
+                    Event::Submit => this.replace_found(false, cx),
+                    Event::Next => this.find_step(true, cx),
+                    Event::Previous => this.find_step(false, cx),
+                    Event::Cancel => this.close_find(window, cx),
+                    _ => {}
+                }),
+            ];
+            self.find = Some(FindBar { tab: id, query, new, replacing, _subscriptions: subscriptions });
+        }
+        let Some(find) = &mut self.find else { return };
+        find.replacing |= replacing;
+        find.query.update(cx, |query, cx| {
+            query.set_text(&text, cx);
+            query.select_all(cx);
+        });
+        body.update(cx, |body, cx| {
+            body.find_open(cx);
+            body.find(&text, cx);
+        });
+        self.last_find = text;
+        window.focus(&find.query.read(cx).focus.clone(), cx);
+        cx.notify();
+    }
+
+    /// The note that the find bar is about.
+    fn find_body(&self) -> Option<Entity<Editor>> {
+        let id = self.find.as_ref()?.tab;
+        self.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.body.clone())
+    }
+
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(body) = self.find_body() {
+            body.update(cx, |body, cx| body.find_step(forward, cx));
+        }
+        cx.notify();
+    }
+
+    fn replace_found(&mut self, all: bool, cx: &mut Context<Self>) {
+        let (Some(body), Some(find)) = (self.find_body(), &self.find) else { return };
+        let new = find.new.read(cx).text().to_string();
+        let (_, before) = body.read(cx).found();
+        if before == 0 {
+            return;
+        }
+        if all {
+            let count = body.update(cx, |body, cx| body.replace_all_found(&new, cx));
+            let left = before - count;
+            let mut message = format!("Replaced {count}");
+            if left > 0 {
+                message += &format!(", {left} left as {} part of a table", if left == 1 { "it is" } else { "they are" });
+            }
+            self.say(message, cx);
+        } else if !body.update(cx, |body, cx| body.replace_found(&new, cx)) {
+            self.say("This one cannot be replaced without breaking the table", cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the bar and goes back to the note.
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Someone who went on in the note stays where they are.
+        let go = self.find.as_ref().is_some_and(|find| {
+            [&find.query, &find.new].iter().any(|field| field.read(cx).focus.is_focused(window))
+        });
+        if let Some(body) = self.find_body() {
+            body.update(cx, |body, cx| body.find_close(go, cx));
+        }
+        self.find = None;
+        self.focus_active(window, cx);
+    }
+
+    /// The bar goes along to the note in use, and closes where there is none.
+    fn move_find(&mut self, cx: &mut Context<Self>) {
+        let now = self.tabs.get(self.active).filter(|tab| tab.path.as_deref().is_some_and(is_note));
+        let now = now.map(|tab| (tab.id, tab.body.clone()));
+        if self.find.is_none() || self.find.as_ref().map(|find| find.tab) == now.as_ref().map(|now| now.0) {
+            return;
+        }
+        if let Some(body) = self.find_body() {
+            body.update(cx, |body, cx| body.find_close(false, cx));
+        }
+        match (now, &mut self.find) {
+            (Some((id, body)), Some(find)) => {
+                find.tab = id;
+                body.update(cx, |body, cx| body.find_in_background(&self.last_find, cx));
+            }
+            _ => self.find = None,
+        }
+    }
+
+    // ---- tags -------------------------------------------------------------
+
+    /// Brings the list of tags in line with the vault.
+    fn refresh_tags(&mut self, cx: &App) {
+        self.tags = self.vault().tags();
+        // Spelled as in the list; those that are gone are dropped.
+        let chosen = std::mem::take(&mut self.chosen_tags);
+        self.chosen_tags = chosen.iter().filter_map(|chosen| Some(self.tags[self.tag_row(chosen)?].name.clone())).collect();
+        self.tagged = if self.chosen_tags.is_empty() { vec![] } else { self.vault().tagged(&self.chosen_tags) };
+        let among: HashSet<&Path> = self.tagged.iter().map(PathBuf::as_path).collect();
+        let query = self.tag_search.read(cx).text();
+        self.tag_hits = self.vault().search_among(query, self.settings.search_in[1], 200, |path| among.contains(path));
+        if self.pane == Some(Pane::Tags) {
+            self.pane_at = self.pane_at.min(self.pane_len(Pane::Tags, cx).saturating_sub(1));
+        }
+    }
+
+    /// Chooses what one of the searches looks at.
+    fn look_in(&mut self, slot: usize, what: SearchIn, cx: &mut Context<Self>) {
+        self.settings.search_in[slot] = what;
+        self.side_scroll[if slot == 0 { 0 } else { 2 }].set_offset(point(px(0.), px(0.)));
+        self.refresh_search(cx);
+        self.refresh_tags(cx);
+    }
+
+    /// Whether the notes with the chosen tags are being searched.
+    fn searches_tagged(&self, cx: &App) -> bool {
+        !self.chosen_tags.is_empty() && !self.tag_search.read(cx).text().trim().is_empty()
+    }
+
+    fn is_chosen(&self, tag: &str) -> bool {
+        self.chosen_tags.iter().any(|chosen| tags::same(chosen, tag))
+    }
+
+    fn tag_row(&self, name: &str) -> Option<usize> {
+        self.tags.iter().position(|tag| tags::same(&tag.name, name))
+    }
+
+    /// Scrolls to the chosen tag.
+    fn show_tag(&self) {
+        if let Some(row) = self.chosen_tags.first().and_then(|chosen| self.tag_row(chosen)) {
+            self.tag_scroll[0].scroll_to_item(row);
+        }
+    }
+
+    /// The text of a note, with what was not saved yet.
+    fn note_text(&self, path: &Path, cx: &App) -> Option<String> {
+        match self.tabs.iter().find(|tab| tab.path.as_deref() == Some(path)) {
+            Some(tab) => Some(tab.body.read(cx).text().to_string()),
+            None => Some(self.vault().notes.get(path)?.text.replace("\r\n", "\n")),
+        }
+    }
+
+    /// Changes the properties of a note. In an open one, that can be undone.
+    fn toggle_tag(&mut self, path: &Path, tag: &str, cx: &mut Context<Self>) {
+        let open = self.tabs.iter().position(|tab| tab.path.as_deref() == Some(path));
+        let full = self.vault().root.join(path);
+        let (text, crlf) = match open {
+            Some(index) => (self.tabs[index].body.read(cx).text().to_string(), false),
+            None => match std::fs::read_to_string(&full) {
+                Ok(text) => (text.replace("\r\n", "\n"), text.contains("\r\n")),
+                Err(error) => return self.say(format!("Could not read the note: {error}"), cx),
+            },
+        };
+        let on = !tags::tags(&text).iter().any(|own| tags::same(own, tag));
+        let Some((range, new)) = tags::change(&text, tag, on) else {
+            let message = match on {
+                true => "The tags of this note are written in a way that can only be changed by hand".to_string(),
+                false => format!("#{tag} is in the text of this note, so it can only be removed there"),
+            };
+            return self.say(message, cx);
+        };
+        let mut changed = text;
+        changed.replace_range(range.clone(), &new);
+        match open {
+            Some(index) => {
+                self.tabs[index].body.update(cx, |body, cx| body.change_elsewhere(range, &new, cx));
+                self.edited(self.tabs[index].id, cx);
+                self.save(index, cx);
+            }
+            None => {
+                let out = if crlf { changed.replace('\n', "\r\n") } else { changed.clone() };
+                if let Err(error) = vault::write_atomic(&full, &out) {
+                    return self.say(format!("Not saved: {error:#}"), cx);
+                }
+                self.rescan(cx);
+            }
+        }
+        if !on && tags::tags(&changed).iter().any(|own| tags::same(own, tag)) {
+            self.say(format!("#{tag} is also in the text of this note"), cx);
+        }
+        if let Some(picker) = &self.picker {
+            // Ready for the next one.
+            picker.query.update(cx, |query, cx| query.select_all(cx));
+            let selected = picker.selected;
+            self.filter_picker(cx);
+            if let Some(picker) = &mut self.picker {
+                let same = |item: &PickItem| matches!(&item.cmd, Cmd::ToggleTag(_, there) if tags::same(there, tag));
+                picker.selected = picker.items.iter().position(same).unwrap_or(selected);
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- lists with the keyboard ------------------------------------------
+
+    fn pane_len(&self, pane: Pane, cx: &App) -> usize {
+        match pane {
+            Pane::Files => self.tree.len(),
+            Pane::Results => self.results.len(),
+            Pane::Tags => self.tags.len() + if self.searches_tagged(cx) { self.tag_hits.len() } else { self.tagged.len() },
+            Pane::Backlinks => self.backlinks.len(),
+            Pane::Outline => self.outline.len(),
+        }
+    }
+
+    /// The file or folder chosen with the keyboard.
+    fn pane_file(&self, window: &Window) -> Option<PathBuf> {
+        let there = self.pane == Some(Pane::Files) && self.focus.is_focused(window);
+        self.tree.get(self.pane_at).filter(|_| there).map(|row| row.path.clone())
+    }
+
+    /// Gives a sidebar the keyboard, opening it if needed.
+    fn enter_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        match pane {
+            Pane::Files => self.show_left(LeftPane::Files, cx),
+            Pane::Results => self.show_left(LeftPane::Search, cx),
+            Pane::Tags => self.show_left(LeftPane::Tags, cx),
+            Pane::Backlinks | Pane::Outline => {
+                let shown = if pane == Pane::Outline { RightPane::Outline } else { RightPane::Backlinks };
+                (self.right, self.last_right) = (Some(shown), shown);
+            }
+        }
+        let current = self.current_path();
+        self.pane_at = match pane {
+            Pane::Files => self.tree.iter().position(|row| Some(&row.path) == current.as_ref()).unwrap_or(0),
+            Pane::Tags => self.chosen_tags.first().and_then(|chosen| self.tag_row(chosen)).unwrap_or(0),
+            _ => 0,
+        };
+        self.pane = Some(pane);
+        window.focus(&self.focus, cx);
+        self.pane_go(self.pane_at, cx);
+    }
+
+    fn pane_go(&mut self, to: usize, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane else { return };
+        self.pane_at = to.min(self.pane_len(pane, cx).saturating_sub(1));
+        // Results are under the name of their note, which takes a place in the list too.
+        let row = |mentions: &[Mention], at: usize| {
+            let shown = &mentions[..(at + 1).min(mentions.len())];
+            let names = shown.iter().enumerate().filter(|(i, m)| *i == 0 || shown[i - 1].path != m.path).count();
+            (names + shown.iter().filter(|m| !m.snippet.is_empty()).count()).saturating_sub(1)
+        };
+        match pane {
+            Pane::Files => self.tree_scroll.scroll_to_item(self.pane_at, ScrollStrategy::Nearest),
+            Pane::Results => self.side_scroll[0].scroll_to_item(row(&self.results, self.pane_at)),
+            Pane::Backlinks => self.side_scroll[1].scroll_to_item(row(&self.backlinks, self.pane_at)),
+            Pane::Outline => self.outline_scroll.scroll_to_item(self.pane_at),
+            Pane::Tags => match self.pane_at.checked_sub(self.tags.len()) {
+                Some(hit) if self.searches_tagged(cx) => self.side_scroll[2].scroll_to_item(row(&self.tag_hits, hit)),
+                Some(note) => self.tag_scroll[1].scroll_to_item(note),
+                None => self.tag_scroll[0].scroll_to_item(self.pane_at),
+            },
+        }
+        cx.notify();
+    }
+
+    fn pane_act(&mut self, pane: Pane, act: Act, count: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let (at, n, last) = (self.pane_at, count.unwrap_or(1), self.pane_len(pane, cx).saturating_sub(1));
+        let row = self.tree.get(at).filter(|_| pane == Pane::Files).map(|row| (row.path.clone(), row.folder));
+        // Where new things go: the chosen folder, or that of the chosen file.
+        let folder = match &row {
+            Some((path, true)) => path.clone(),
+            Some((path, false)) => path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            None => PathBuf::new(),
+        };
+        match act {
+            Act::Motion(Motion::Down) => self.pane_go(at + n, cx),
+            Act::Motion(Motion::Up | Motion::PreviousLine) => self.pane_go(at.saturating_sub(n), cx),
+            Act::Motion(Motion::Top | Motion::LineStart) => self.pane_go(n - 1, cx),
+            Act::Motion(Motion::Bottom | Motion::LineEnd) => self.pane_go(count.map_or(last, |n| n - 1), cx),
+            Act::Scroll(Scroll::HalfDown | Scroll::PageDown) => self.pane_go(at + 12 * n, cx),
+            Act::Scroll(Scroll::HalfUp | Scroll::PageUp) => self.pane_go(at.saturating_sub(12 * n), cx),
+            Act::Motion(Motion::Right | Motion::NextLine) | Act::Insert(Place::Below) | Act::Follow { .. } => match (pane, row) {
+                (Pane::Files, Some((path, true))) => {
+                    let open = self.expanded.contains(&path);
+                    if open && act != Act::Motion(Motion::Right) {
+                        self.expanded.remove(&path);
+                    } else if open {
+                        return self.pane_go(at + 1, cx);
+                    } else {
+                        self.expanded.insert(path);
+                    }
+                    self.rebuild_tree();
+                }
+                (Pane::Files, Some((path, false))) => self.open(&path, false, window, cx),
+                (Pane::Results | Pane::Backlinks, _) => {
+                    let list = if pane == Pane::Results { &self.results } else { &self.backlinks };
+                    if let Some((path, offset)) = list.get(at).map(|m| (m.path.clone(), m.offset)) {
+                        self.open_at(&path, offset, window, cx);
+                    }
+                }
+                (Pane::Tags, _) => match (self.tags.get(at).cloned(), at.checked_sub(self.tags.len())) {
+                    // To the right are the notes that have it.
+                    (Some(tag), _) if act == Act::Motion(Motion::Right) => {
+                        if !self.is_chosen(&tag.name) {
+                            self.run(Cmd::ChooseTag(tag.name, false), window, cx);
+                        }
+                        self.pane_go(self.tags.len(), cx);
+                    }
+                    (Some(tag), _) => self.run(Cmd::ChooseTag(tag.name, false), window, cx),
+                    (None, Some(hit)) if self.searches_tagged(cx) => {
+                        if let Some((path, offset)) = self.tag_hits.get(hit).map(|m| (m.path.clone(), m.offset)) {
+                            self.open_at(&path, offset, window, cx);
+                        }
+                    }
+                    (None, Some(note)) => {
+                        if let Some(path) = self.tagged.get(note).cloned() {
+                            self.open(&path, false, window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+                (Pane::Outline, _) => {
+                    if let (Some((line, ..)), Some(tab)) = (self.outline.get(at), self.tabs.get(self.active)) {
+                        tab.body.update(cx, |body, cx| body.jump_to_line(*line, cx));
+                        self.focus_active(window, cx);
+                    }
+                }
+                _ => {}
+            },
+            // Closes a folder, or goes up to the one around.
+            Act::Motion(Motion::Left) if pane == Pane::Tags => {
+                if at >= self.tags.len() {
+                    let chosen = self.chosen_tags.first().and_then(|chosen| self.tag_row(chosen));
+                    self.pane_go(chosen.unwrap_or(0), cx);
+                }
+            }
+            // Narrows the notes down to those that have this tag too.
+            Act::Visual { .. } => {
+                if let Some(tag) = self.tags.get(at).filter(|_| pane == Pane::Tags) {
+                    self.run(Cmd::ChooseTag(tag.name.clone(), true), window, cx);
+                }
+            }
+            Act::Motion(Motion::Left) => {
+                let Some((path, _)) = row else { return };
+                if self.expanded.remove(&path) {
+                    self.rebuild_tree();
+                } else if let Some(up) = self.tree.iter().position(|row| Some(row.path.as_path()) == path.parent()) {
+                    self.pane_go(up, cx);
+                }
+            }
+            Act::Prompt(_) if pane == Pane::Tags && !self.chosen_tags.is_empty() => {
+                self.pane = None;
+                self.tag_search.update(cx, |search, cx| search.select_all(cx));
+                window.focus(&self.tag_search.read(cx).focus.clone(), cx);
+            }
+            Act::Prompt(_) => self.run(Cmd::SearchVault, window, cx),
+            Act::File(FileAct::NewNote) => self.run(Cmd::NewNoteIn(folder), window, cx),
+            Act::File(FileAct::NewFolder) => self.run(Cmd::NewFolder(folder), window, cx),
+            Act::File(act) => {
+                let Some((path, is_folder)) = row else { return };
+                match act {
+                    FileAct::Rename => self.run(Cmd::Rename(path), window, cx),
+                    FileAct::Delete => {
+                        self.run(Cmd::Delete(path), window, cx);
+                        self.enter_pane(Pane::Files, window, cx);
+                        self.pane_go(at, cx);
+                    }
+                    FileAct::CopyLink if !is_folder => self.run(Cmd::CopyLink(path), window, cx),
+                    FileAct::NewTab if !is_folder => self.run(Cmd::OpenInNewTab(path), window, cx),
+                    FileAct::Beside if !is_folder => self.run(Cmd::OpenBeside(path), window, cx),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Goes to the next of what is beside each other: left sidebar, the sides, right sidebar.
+    fn go_sideways(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self.has_vault();
+        let pane = self.pane.filter(|_| self.focus.is_focused(window));
+        let in_left = matches!(pane, Some(Pane::Files | Pane::Results | Pane::Tags));
+        let in_right = matches!(pane, Some(Pane::Backlinks | Pane::Outline));
+        let side = |this: &mut Self, right: bool, window: &mut Window, cx: &mut Context<Self>| {
+            match this.front(right).filter(|_| this.is_split() && this.side() != right) {
+                Some(index) => this.activate(index, window, cx),
+                None => this.focus_active(window, cx),
+            }
+        };
+        match right {
+            true if in_right => {}
+            true if in_left => side(self, false, window, cx),
+            true if self.is_split() && !self.side() => side(self, true, window, cx),
+            true => match self.right.filter(|_| known) {
+                Some(RightPane::Backlinks) => self.enter_pane(Pane::Backlinks, window, cx),
+                Some(RightPane::Outline) => self.enter_pane(Pane::Outline, window, cx),
+                None => {}
+            },
+            false if in_left => {}
+            false if in_right => side(self, true, window, cx),
+            false if self.side() => side(self, false, window, cx),
+            false => match self.left.filter(|_| known) {
+                Some(LeftPane::Search) if self.results.is_empty() => self.run(Cmd::SearchVault, window, cx),
+                Some(LeftPane::Search) => self.enter_pane(Pane::Results, window, cx),
+                Some(LeftPane::Files) => self.enter_pane(Pane::Files, window, cx),
+                Some(LeftPane::Tags) => self.enter_pane(Pane::Tags, window, cx),
+                None => {}
+            },
+        }
+    }
+
+    // ---- the line for commands --------------------------------------------
+
+    fn open_prompt(&mut self, kind: char, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| Editor::new(Mode::Field, "", window, cx));
+        let subscription = cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
+            let Some(from) = this.prompt.as_ref().map(|prompt| prompt.from) else { return };
+            let text = input.read(cx).text().to_string();
+            let body = this.tabs.get(this.active).map(|tab| tab.body.clone()).filter(|_| kind != ':');
+            match event {
+                Event::Changed => {
+                    // Shows the first place while typing.
+                    if let Some(body) = body {
+                        body.update(cx, |body, cx| body.vim_search(&text, kind == '?', from, cx));
+                    }
+                }
+                Event::Submit => {
+                    this.focus_active(window, cx);
+                    let Some(body) = body else { return this.command(text.trim(), window, cx) };
+                    if text.is_empty() {
+                        // The same as last time.
+                        body.update(cx, |body, cx| body.vim_act(Act::Motion(Motion::Found { turned: false }), None, window, cx));
+                    } else if !body.update(cx, |body, cx| body.vim_search(&text, kind == '?', from, cx)) {
+                        this.say(format!("“{text}” is not in this note"), cx);
+                    }
+                }
+                Event::Cancel => {
+                    if let Some(body) = body {
+                        body.update(cx, |body, cx| body.vim_visit(from, cx));
+                        if let Some(search) = &mut cx.default_global::<Shared>().search {
+                            search.lit = false;
+                        }
+                    }
+                    this.focus_active(window, cx);
+                }
+                Event::Blur => this.prompt = None,
+                _ => {}
+            }
+            cx.notify();
+        });
+        let from = self.tabs.get(self.active).map_or(0, |tab| tab.body.read(cx).vim_place());
+        window.focus(&input.read(cx).focus.clone(), cx);
+        self.prompt = Some(Prompt { kind, input, from, _subscription: subscription });
+        cx.notify();
+    }
+
+    /// What is typed after a colon.
+    fn command(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let rest = rest.trim();
+        let named = |this: &Self| this.vault().resolve(rest).filter(|_| !rest.is_empty());
+        let cmd = match word.trim_end_matches('!') {
+            "" => return,
+            "w" | "write" | "wa" => Cmd::Save,
+            // Closing always saves.
+            "q" | "quit" | "wq" | "x" | "close" | "bd" => Cmd::CloseTab,
+            "qa" | "qall" | "wqa" | "xa" => {
+                self.save_all(cx);
+                if !self.tabs.iter().any(|tab| tab.dirty) {
+                    self.remember(cx);
+                    cx.quit();
+                }
+                return;
+            }
+            "e" | "edit" if rest.is_empty() => Cmd::QuickOpen,
+            "e" | "edit" => named(self).map_or(Cmd::CreateNamed(rest.into()), Cmd::OpenNote),
+            "tabe" | "tabnew" | "tabedit" => named(self).map_or(Cmd::NewTab, Cmd::OpenInNewTab),
+            "vs" | "vsp" | "vsplit" => named(self).map_or(Cmd::Split, Cmd::OpenBeside),
+            "bn" | "bnext" | "tabn" | "tabnext" => Cmd::NextTab,
+            "bp" | "bprevious" | "tabp" | "tabprevious" => Cmd::PreviousTab,
+            "noh" | "nohl" | "nohlsearch" => {
+                if let Some(search) = &mut cx.default_global::<Shared>().search {
+                    search.lit = false;
+                }
+                return window.refresh();
+            }
+            "h" | "help" => {
+                self.open_settings(window, cx);
+                return self.show_section(VIM, cx);
+            }
+            word => {
+                let Ok(line) = word.parse::<usize>() else {
+                    return self.say(format!("“{word}” is not a command here; :help lists the keys"), cx);
+                };
+                if let Some(tab) = self.tabs.get(self.active) {
+                    let act = Act::Motion(Motion::Bottom);
+                    tab.body.clone().update(cx, |body, cx| body.vim_act(act, Some(line.max(1)), window, cx));
+                }
+                return;
+            }
+        };
+        self.run(cmd, window, cx);
+    }
+
+    // ---- keys in the settings ---------------------------------------------
+
+    fn show_section(&mut self, section: &'static str, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.panel {
+            panel.section = section;
+            panel.scroll = ScrollHandle::new();
+            (panel.cursor, panel.recording) = (None, None);
+            panel.filter.update(cx, |filter, cx| filter.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// The lines of the open section.
+    fn panel_items(&self, panel: &Panel, cx: &App) -> Vec<Item> {
+        let query = panel.filter.read(cx).text().trim().to_lowercase();
+        let mut items = vec![];
+        if query.is_empty() {
+            let options = OPTIONS.iter().enumerate().filter(|(_, o)| o.section == panel.section && (o.shown)(&self.settings));
+            items.extend(options.map(|(i, _)| Item::Option(i)));
+        }
+        let rows: Vec<Row> = match panel.section {
+            SHORTCUTS => keys::shortcuts().collect(),
+            VIM if self.settings.vim => keys::vim_rows().collect(),
+            _ => return items,
+        };
+        if query.is_empty() {
+            items.push(Item::ResetAll);
+        }
+        let mut group = "";
+        for row in rows {
+            let has = |key: &String| keys::shown(key).to_lowercase() == query || keys::shown(key).to_lowercase().starts_with(&query);
+            if !query.is_empty() && !row.title().to_lowercase().contains(&query) && !row.other_words().contains(&query) && !row.keys(&self.settings).iter().any(has) {
+                continue;
+            }
+            if row.group() != group {
+                group = row.group();
+                items.push(Item::Heading(group));
+            }
+            items.push(Item::Keys(row));
+        }
+        items
+    }
+
+    /// A key in the settings window, outside of its fields.
+    fn panel_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = &self.panel else { return false };
+        let items = self.panel_items(panel, cx);
+        let at = panel.cursor;
+        let usable = |i: &usize| !matches!(items[*i], Item::Heading(_));
+        let vim = self.settings.vim;
+        let to = match name {
+            "down" => at.map_or(0, |at| at + 1),
+            "j" if vim => at.map_or(0, |at| at + 1),
+            "up" => at.map_or(0, |at| at.saturating_sub(1)),
+            "k" if vim => at.map_or(0, |at| at.saturating_sub(1)),
+            "ctrl-d" if vim => at.unwrap_or(0) + 8,
+            "ctrl-u" if vim => at.unwrap_or(0).saturating_sub(8),
+            "G" if vim => items.len(),
+            "g" if vim => 0,
+            "tab" | "shift-tab" => {
+                let all = sections();
+                let here = all.iter().position(|section| *section == panel.section).unwrap_or(0);
+                let by = if name == "tab" { 1 } else { all.len() - 1 };
+                self.show_section(all[(here + by) % all.len()], cx);
+                return true;
+            }
+            "/" if panel.section == SHORTCUTS || panel.section == VIM && vim => {
+                window.focus(&panel.filter.read(cx).focus.clone(), cx);
+                return true;
+            }
+            "left" | "right" | "enter" | "space" | "h" | "l" => {
+                if !vim && matches!(name, "h" | "l") {
+                    return false;
+                }
+                let back = matches!(name, "left" | "h");
+                if let Some(item) = at.and_then(|at| items.get(at)).copied() {
+                    self.use_item(item, back, window, cx);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        let back = at.is_some_and(|at| to < at);
+        let to = to.min(items.len().saturating_sub(1));
+        // Past the headings.
+        let found = if back { (0..=to).rev().find(usable) } else { (to..items.len()).find(usable) };
+        if let Some(panel) = &mut self.panel
+            && let Some(to) = found.or(at)
+        {
+            panel.cursor = Some(to);
+            panel.scroll.scroll_to_item(to);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Changes what is chosen in the settings with the keyboard.
+    fn use_item(&mut self, item: Item, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = match item {
+            Item::Heading(_) => return,
+            Item::ResetAll => Cmd::ResetAllKeys,
+            Item::Keys(row) => Cmd::Record(row),
+            Item::Option(i) => match &OPTIONS[i].control {
+                Control::Switch(get, _) => Cmd::Set(i, !get(&self.settings) as usize),
+                Control::Choice(labels, get, _) => {
+                    let by = if back { labels.len() - 1 } else { 1 };
+                    Cmd::Set(i, (get(&self.settings) + by) % labels.len())
+                }
+                Control::Number(range, get, _) => {
+                    let now = get(&self.settings);
+                    let to = if back { now - 1 } else { now + 1 };
+                    if !range.contains(&to) {
+                        return;
+                    }
+                    Cmd::Set(i, to)
+                }
+                Control::Folder(..) => {
+                    let field = self.panel.as_ref().and_then(|panel| panel.fields.iter().find(|(option, ..)| *option == i));
+                    if let Some((_, field, _)) = field {
+                        window.focus(&field.read(cx).focus.clone(), cx);
+                    }
+                    return;
+                }
+            },
+        };
+        self.run(cmd, window, cx);
+    }
+
+    /// A key while the settings wait for new ones.
+    fn record(&mut self, stroke: &Keystroke, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        let Some(recording) = &mut panel.recording else { return };
+        cx.notify();
+        let row = recording.row;
+        if name == "escape" {
+            panel.recording = None;
+            return;
+        }
+        if recording.asks.is_some() {
+            if name == "enter" {
+                self.run(Cmd::TakeKeys, window, cx);
+            }
+            return;
+        }
+        if recording.keys.is_empty() && name == "backspace" {
+            panel.recording = None;
+            return self.choose_keys(row, vec![], window, cx);
+        }
+        if !row.is_vim() {
+            match keys::as_shortcut(stroke) {
+                Ok(key) => {
+                    panel.recording = None;
+                    self.choose_keys(row, vec![key], window, cx);
+                }
+                Err(why) => self.say(why, cx),
+            }
+            return;
+        }
+        if recording.keys.is_empty() && name.parse::<usize>().is_ok_and(|digit| digit > 0) {
+            return self.say("Numbers say how often to do something", cx);
+        }
+        recording.keys.push(name);
+        // Vim keys can be several, so wait whether more come.
+        recording.done = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(900)).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(recording) = this.panel.as_mut().and_then(|panel| panel.recording.take()) else { return };
+                this.choose_keys(recording.row, vec![recording.keys.join(" ")], window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Gives a line of the settings these keys. If something else has one of them, asks first.
+    fn choose_keys(&mut self, row: Row, keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut settings = self.settings.clone();
+        let from = row.assign(keys.clone(), &mut settings);
+        cx.notify();
+        if from.is_empty() {
+            self.settings = settings;
+            return self.apply_settings(window, cx);
+        }
+        let Some(panel) = &self.panel else { return };
+        let at = self.panel_items(panel, cx).iter().position(|item| matches!(item, Item::Keys(there) if *there == row));
+        if let Some(panel) = &mut self.panel {
+            panel.recording = Some(Recording { row, keys: vec![], done: None, asks: Some(Taken { keys, from }) });
+            window.focus(&self.focus, cx);
+            // The question makes the line higher; it should not end below the window.
+            let scroll = &panel.scroll;
+            if let Some(line) = at.and_then(|at| scroll.bounds_for_item(at)) {
+                let hidden = line.top() + px(QUESTION) - scroll.bounds().bottom();
+                if hidden > px(0.) {
+                    let offset = scroll.offset();
+                    scroll.set_offset(point(offset.x, offset.y - hidden));
+                }
+            }
+        }
     }
 
     // ---- commands ---------------------------------------------------------
@@ -1747,25 +2868,38 @@ impl Workspace {
             return cx.notify();
         }
         let panel = self.panel.is_some();
-        if !matches!(cmd, Cmd::Set(..) | Cmd::Settings) {
+        let recording = self.panel.as_mut().and_then(|panel| panel.recording.take());
+        let about_keys =
+            matches!(cmd, Cmd::Record(_) | Cmd::TakeKeys | Cmd::KeepKeys | Cmd::ResetKeys(_) | Cmd::ResetAllKeys);
+        if !about_keys && !matches!(cmd, Cmd::Set(..) | Cmd::Settings) {
             self.panel = None;
         }
-        if self.picker.take().is_some() {
+        // Several tags can be ticked in a row.
+        if !matches!(cmd, Cmd::ToggleTag(..)) && self.picker.take().is_some() {
             self.focus_active(window, cx);
         }
+        // In the file list, commands are about the file chosen there.
+        let chosen = self.pane_file(window);
         let folder = self.current_path().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
         match cmd {
-            Cmd::NewNote => self.new_note(&folder, window, cx),
+            Cmd::NewNote => self.new_note(&self.note_folder().unwrap_or(folder), window, cx),
             Cmd::Editor(op) => {
                 self.focus_active(window, cx);
                 if let Some(tab) = self.tabs.get(self.active).filter(|t| t.path.as_deref().is_some_and(is_note)) {
-                    tab.body.clone().update(cx, |body, cx| body.perform(op, window, cx));
+                    let body = tab.body.clone();
+                    if let Op::Insert(what) = op
+                        && !body.read(cx).can_insert(what)
+                    {
+                        let reading = body.read(cx).reading;
+                        self.say(if reading { "Notes cannot be changed in the reading view" } else { "This does not fit here" }, cx);
+                    }
+                    body.update(cx, |body, cx| body.perform(op, window, cx));
                 }
             }
             Cmd::NewNoteIn(folder) => self.new_note(&folder, window, cx),
             Cmd::NewDrawing(folder) => self.new_drawing(&folder, window, cx),
             Cmd::NewDrawingHere => self.new_drawing(&folder, window, cx),
-            Cmd::CreateNamed(name) => self.create_named(&name, false, window, cx),
+            Cmd::CreateNamed(name) => self.create_named(&self.placed(&name), false, window, cx),
             Cmd::NewFolder(parent) if self.has_vault() => {
                 let path = self.vault().free_path(&parent, "New folder", "");
                 match std::fs::create_dir_all(self.vault().root.join(&path)) {
@@ -1800,6 +2934,37 @@ impl Workspace {
                     self.activate(index, window, cx);
                 }
             }
+            Cmd::GoLeft => self.go_sideways(false, window, cx),
+            Cmd::GoRight => self.go_sideways(true, window, cx),
+            Cmd::GoToFiles if self.has_vault() => self.enter_pane(Pane::Files, window, cx),
+            Cmd::GoToTags if self.has_vault() => self.enter_pane(Pane::Tags, window, cx),
+            Cmd::Find => self.open_find(false, window, cx),
+            Cmd::Replace => self.open_find(true, window, cx),
+            Cmd::TagNote(path) if is_note(&path) => self.open_picker(Pick::Tags(path), window, cx),
+            Cmd::TagCurrent => match chosen.or(self.current_path()).filter(|path| is_note(path)) {
+                Some(path) if self.vault().notes.contains_key(&path) => self.open_picker(Pick::Tags(path), window, cx),
+                _ => self.say("Only notes can have tags", cx),
+            },
+            Cmd::ToggleTag(path, tag) => self.toggle_tag(&path, &tag, cx),
+            Cmd::ChooseTag(tag, more) => {
+                let was = self.is_chosen(&tag);
+                if !more || self.chosen_tags.is_empty() {
+                    // Another tag starts anew; narrowing down goes on with the same search.
+                    self.tag_search.update(cx, |search, cx| search.set_text("", cx));
+                }
+                match more {
+                    true if was => self.chosen_tags.retain(|chosen| !tags::same(chosen, &tag)),
+                    true => self.chosen_tags.push(tag),
+                    // A second click lets go of it.
+                    false if was && self.chosen_tags.len() == 1 => self.chosen_tags.clear(),
+                    false => self.chosen_tags = vec![tag],
+                }
+                self.tag_scroll[1].set_offset(point(px(0.), px(0.)));
+                self.side_scroll[2].set_offset(point(px(0.), px(0.)));
+                self.refresh_tags(cx);
+            }
+            Cmd::GoToBacklinks if self.has_vault() => self.enter_pane(Pane::Backlinks, window, cx),
+            Cmd::GoToOutline if self.has_vault() => self.enter_pane(Pane::Outline, window, cx),
             Cmd::OpenOutside(path) => cx.open_with_system(&self.vault().root.join(path)),
             Cmd::OpenVault => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -1873,7 +3038,35 @@ impl Workspace {
                 let example = if self.image_wikilinks { "![[image.png]]" } else { "![image](path/image.png)" };
                 self.say(format!("Pasted images are now linked as {example}"), cx);
             }
+            Cmd::ToggleVim => {
+                self.settings.vim = !self.settings.vim;
+                self.apply_settings(window, cx);
+                self.say(if self.settings.vim { "Vim keys are on" } else { "Vim keys are off" }, cx);
+            }
             Cmd::Settings => self.open_settings(window, cx),
+            Cmd::Record(row) => {
+                if let Some(panel) = &mut self.panel {
+                    panel.recording = Some(Recording { row, keys: vec![], done: None, asks: None });
+                    window.focus(&self.focus, cx);
+                }
+            }
+            Cmd::TakeKeys => {
+                if let Some(Recording { row, asks: Some(asks), .. }) = recording {
+                    row.assign(asks.keys, &mut self.settings);
+                    self.apply_settings(window, cx);
+                }
+            }
+            Cmd::KeepKeys => {}
+            Cmd::ResetKeys(row) => {
+                self.choose_keys(row, row.usual(), window, cx);
+            }
+            Cmd::ResetAllKeys => {
+                match self.panel.as_ref().map(|panel| panel.section) {
+                    Some(SHORTCUTS) => self.settings.keys.clear(),
+                    _ => self.settings.vim_keys.clear(),
+                }
+                self.apply_settings(window, cx);
+            }
             Cmd::Set(option, value) => {
                 match &OPTIONS[option].control {
                     Control::Switch(_, set) => set(&mut self.settings, value == 1),
@@ -1881,8 +3074,10 @@ impl Workspace {
                     Control::Folder(..) => {}
                 }
                 self.apply_settings(window, cx);
+                self.remember(cx);
             }
             Cmd::Dismiss if panel => self.focus_active(window, cx),
+            Cmd::Dismiss if self.find.is_some() => self.close_find(window, cx),
             Cmd::DailyNote if self.has_vault() => {
                 let name = chrono::Local::now().format("%Y-%m-%d").to_string();
                 match self.vault().resolve(&name) {
@@ -1896,14 +3091,19 @@ impl Workspace {
             }
             Cmd::Rename(path) => self.start_rename(path, window, cx),
             Cmd::RenameCurrent => {
-                if let Some(path) = self.current_path() {
+                if let Some(path) = chosen.or(self.current_path()) {
                     self.start_rename(path, window, cx);
                 }
             }
             Cmd::Delete(path) => self.delete(&path, window, cx),
             Cmd::DeleteCurrent => {
-                if let Some(path) = self.current_path() {
+                if let Some(path) = chosen.or(self.current_path()) {
                     self.delete(&path, window, cx);
+                }
+            }
+            Cmd::CopyLinkCurrent => {
+                if let Some(path) = chosen.or(self.current_path()) {
+                    self.run(Cmd::CopyLink(path), window, cx);
                 }
             }
             Cmd::CopyLink(path) => {
@@ -1952,10 +3152,15 @@ impl Workspace {
         self.image_wikilinks = self.settings.image_wikilinks.unwrap_or_else(|| self.vault().prefers_wikilinks());
         let mono = Theme::get(cx).mono.clone();
         cx.set_global(Theme::new(!self.settings.light, mono));
+        self.keymap = Keymap::new(&self.settings);
+        rebind(&self.settings, cx);
+        let (vim, clipboard) = (self.settings.vim, self.settings.vim_clipboard);
+        let escape = self.settings.vim_escape.clone();
         let zoom = self.zoom();
         for tab in &self.tabs {
             tab.body.update(cx, |body, cx| {
                 body.zoom = zoom;
+                body.vim_setup(vim, clipboard, &escape, cx);
                 body.refresh(cx);
             });
             if let Some(board) = &tab.drawing {
@@ -1980,7 +3185,7 @@ impl Workspace {
                     let text = field.read(cx).text().trim().trim_end_matches('/').to_string();
                     if valid_folder(&text) {
                         set(&mut this.settings, text);
-                        this.settings.save();
+                        this.remember(cx);
                     }
                     cx.notify();
                 }
@@ -1990,7 +3195,35 @@ impl Workspace {
             });
             fields.push((option, field, subscription));
         }
-        self.panel = Some(Panel { section: OPTIONS[0].section, fields, scroll: ScrollHandle::new() });
+        let filter = cx.new(|cx| {
+            let mut filter = Editor::new(Mode::Field, "", window, cx);
+            filter.placeholder = "Find a key or command".into();
+            filter
+        });
+        let filtering = cx.subscribe_in(&filter, window, |this, filter, event, window, cx| {
+            match event {
+                Event::Changed => {
+                    if let Some(panel) = &mut this.panel {
+                        (panel.cursor, panel.recording) = (None, None);
+                        panel.scroll = ScrollHandle::new();
+                    }
+                }
+                Event::Submit | Event::Next => window.focus(&this.focus, cx),
+                Event::Cancel if !filter.read(cx).text().is_empty() => filter.update(cx, |filter, cx| filter.set_text("", cx)),
+                Event::Cancel => this.run(Cmd::Dismiss, window, cx),
+                _ => {}
+            }
+            cx.notify();
+        });
+        self.panel = Some(Panel {
+            section: OPTIONS[0].section,
+            fields,
+            scroll: ScrollHandle::new(),
+            filter,
+            _filtering: filtering,
+            cursor: None,
+            recording: None,
+        });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -2002,6 +3235,7 @@ impl Workspace {
                 Pick::File => "Find or create a note",
                 Pick::Command => "Run a command",
                 Pick::Vault => "Switch to a vault",
+                Pick::Tags(_) => "Choose tags, or type a new one",
             };
             query.placeholder = hint.into();
             query
@@ -2045,6 +3279,10 @@ impl Workspace {
             Some(picker) if picker.kind == Pick::Vault => self.settings.recent_vaults(),
             _ => vec![],
         };
+        let own = match &self.picker {
+            Some(Picker { kind: Pick::Tags(path), .. }) => tags::tags(&self.note_text(path, cx).unwrap_or_default()),
+            _ => vec![],
+        };
         let Some(picker) = &mut self.picker else { return };
         let query = picker.query.read(cx).text().trim().to_string();
         let mut found: Vec<(i32, PickItem)> = Vec::new();
@@ -2060,7 +3298,21 @@ impl Workspace {
                 let score = vault::fuzzy(&query, &label).or_else(|| Some(vault::fuzzy(&query, &detail)? - 500));
                 if let Some(score) = score {
                     let score = if query.is_empty() { -(i as i32) } else { score };
-                    found.push((score, PickItem { label, detail, cmd: Cmd::GoToVault(root) }));
+                    found.push((score, PickItem { label, detail, cmd: Cmd::GoToVault(root), on: false }));
+                }
+            }
+        } else if let Pick::Tags(path) = &picker.kind {
+            let query = query.trim_start_matches('#');
+            // Those just added may not be saved yet.
+            let new = own.iter().filter(|own| !vault.tags().iter().any(|tag| tags::same(&tag.name, own)));
+            let new: Vec<_> = new.map(|name| Tag { name: name.clone(), count: 1 }).collect();
+            for Tag { name, count } in vault.tags().into_iter().chain(new) {
+                if let Some(score) = vault::fuzzy(query, &name) {
+                    let on = own.iter().any(|own| tags::same(own, &name));
+                    let score = if query.is_empty() { count as i32 } else { score };
+                    let detail = format!("{count} note{}", if count == 1 { "" } else { "s" });
+                    let cmd = Cmd::ToggleTag(path.clone(), name.clone());
+                    found.push((score, PickItem { label: name, detail, cmd, on }));
                 }
             }
         } else if picker.kind == Pick::File {
@@ -2072,28 +3324,37 @@ impl Workspace {
                 // Other files give way to notes that fit as well.
                 let score = score.map(|score| if is_shown(path) { score - 300 } else { score });
                 if let Some(score) = score {
-                    found.push((score, PickItem { label, detail: folder, cmd: Cmd::OpenNote(path.clone()) }));
+                    found.push((score, PickItem { label, detail: folder, cmd: Cmd::OpenNote(path.clone()), on: false }));
                 }
             }
         } else {
-            for (label, cmd) in COMMANDS {
-                if let Some(score) = vault::fuzzy(&query, label) {
-                    let detail = shortcut(cmd).unwrap_or_default();
+            let offered: &[(&str, Cmd)] = &[("Install the new version", Cmd::Update), ("Not now: ask about the new version later", Cmd::UpdateLater)];
+            let offered = offered.iter().filter(|_| self.offer.is_some()).map(|(label, cmd)| (*label, cmd));
+            for (label, cmd) in COMMANDS.iter().map(|c| (c.title, &c.cmd)).chain(offered) {
+                if let Some(score) = vault::fuzzy(&query, label).max(vault::fuzzy(&query, keys::other_words(cmd))) {
+                    let detail = keys::hint(cmd, &self.settings).unwrap_or_default();
                     let score = if query.is_empty() { 0 } else { score };
-                    found.push((score, PickItem { label: label.to_string(), detail, cmd: cmd.clone() }));
+                    found.push((score, PickItem { label: label.to_string(), detail, cmd: cmd.clone(), on: false }));
                 }
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0));
-        found.truncate(60);
+        found.truncate(if picker.kind == Pick::Command { usize::MAX } else { 60 });
         picker.items = found.into_iter().map(|(_, item)| item).collect();
         let exact = picker.items.iter().any(|item| item.label.eq_ignore_ascii_case(&query));
         if picker.kind == Pick::Vault {
-            picker.items.push(PickItem { label: "Open another folder…".into(), detail: String::new(), cmd: Cmd::OpenVault });
+            picker.items.push(PickItem { label: "Open another folder…".into(), detail: String::new(), cmd: Cmd::OpenVault, on: false });
+        }
+        if let Pick::Tags(path) = &picker.kind
+            && let Some(tag) = tags::make(&query)
+            && !picker.items.iter().any(|item| tags::same(&item.label, &tag))
+        {
+            let (label, cmd) = (format!("Create “{tag}”"), Cmd::ToggleTag(path.clone(), tag));
+            picker.items.push(PickItem { label, detail: "New tag".into(), cmd, on: false });
         }
         if picker.kind == Pick::File && !query.is_empty() && !exact {
             let label = format!("Create “{query}”");
-            picker.items.push(PickItem { label, detail: "New note".into(), cmd: Cmd::CreateNamed(query) });
+            picker.items.push(PickItem { label, detail: "New note".into(), cmd: Cmd::CreateNamed(query), on: false });
         }
         cx.notify();
     }
@@ -2173,6 +3434,9 @@ impl Workspace {
             ("pencil", "Rename", Cmd::Rename(path.clone())),
             ("trash", "Delete", Cmd::Delete(path.clone())),
         ];
+        if is_note(&path) {
+            items.insert(3, ("tag", "Tags", Cmd::TagNote(path.clone())));
+        }
         if is_shown(&path) {
             items.insert(1, ("folder-open", "Open in another app", Cmd::OpenOutside(path)));
         }
@@ -2197,7 +3461,7 @@ impl Workspace {
 
     fn button(&self, name: &'static str, label: &'static str, on: bool, cmd: Cmd, cx: &Context<Self>) -> Stateful<Div> {
         let theme = Theme::get(cx);
-        let label = match shortcut(&cmd) {
+        let label = match keys::hint(&cmd, &self.settings) {
             Some(keys) => format!("{label}  {keys}"),
             None => label.to_string(),
         };
@@ -2302,7 +3566,8 @@ impl Workspace {
             }))
             .child(self.pane_tab("search", "Search", pane == LeftPane::Search, cx, |this, window, cx| {
                 this.run(Cmd::SearchVault, window, cx)
-            }));
+            }))
+            .child(self.pane_tab("tag", "Tags", pane == LeftPane::Tags, cx, |this, _, cx| this.show_left(LeftPane::Tags, cx)));
         let here = self.current_path().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
         div()
             .relative()
@@ -2342,29 +3607,365 @@ impl Workspace {
                             .child(self.button("chevrons-down-up", "Collapse all", false, Cmd::CollapseAll, cx)),
                     )
                     .child(self.render_tree(cx)),
+                LeftPane::Tags => d.child(self.render_tags(cx)),
                 LeftPane::Search => d
-                    .child(
-                        div()
-                            .m_2()
-                            .px_2()
-                            .h(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.bg)
-                            .child(icon("search", 14., theme.faint))
-                            .child(div().flex_1().min_w_0().line_height(px(20.)).child(self.search.clone())),
-                    )
+                    .child(search_field(&self.search, theme))
+                    .child(self.render_search_in(0, cx))
                     .child(self.render_mentions(&self.results, 0, cx).map(|d| {
                         let empty = self.results.is_empty() && !self.search.read(cx).text().trim().is_empty();
                         d.when(empty, |d| d.child(hint("No notes match", theme)))
                     })),
             })
             .child(self.edge(DraggedEdge::Left, cx))
+    }
+
+    fn render_find(&self, find: &FindBar, tab: &Tab, cx: &Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let reading = tab.body.read(cx).reading;
+        let (now, count) = tab.body.read(cx).found();
+        let nothing = count == 0 && !find.query.read(cx).text().is_empty();
+        let field = |field: &Entity<Editor>| {
+            div()
+                .flex_1()
+                .min_w(px(40.))
+                .max_w(px(210.))
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.bg)
+                .text_size(px(13.5))
+                .line_height(px(20.))
+                .child(div().flex_1().min_w_0().child(field.clone()))
+        };
+        let tool = |name: &'static str, label: &'static str, usable: bool, act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(label)
+                .size(px(26.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .hover(|d| d.bg(theme.hover))
+                .when(!usable, |d| d.opacity(0.4))
+                .child(icon(name, 16., theme.muted))
+                .tooltip(tip(label))
+                .on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))
+        };
+        let button = |label: &'static str, all: bool| {
+            div()
+                .id(label)
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .text_size(px(12.5))
+                .text_color(theme.text)
+                .hover(|d| d.bg(theme.hover))
+                .when(count == 0, |d| d.opacity(0.4))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.replace_found(all, cx)))
+        };
+        let replacing = find.replacing && !reading;
+        let bar = div()
+            .id("find")
+            .occlude()
+            .w(px(if reading { 390. } else { 420. }))
+            .min_w_0()
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.raised)
+            .shadow(vec![popup_shadow(theme)])
+            .cursor(CursorStyle::Arrow)
+            // Leaves the caret where it is.
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(!reading, |d| {
+                        let (name, label) = if replacing { ("chevron-down", "Only find") } else { ("chevron-right", "Replace") };
+                        d.child(tool(name, label, true, |this, window, cx| {
+                            let Some(find) = &mut this.find else { return };
+                            find.replacing = !find.replacing;
+                            let field = if find.replacing { &find.new } else { &find.query };
+                            window.focus(&field.read(cx).focus.clone(), cx);
+                            cx.notify();
+                        }))
+                    })
+                    .child(field(&find.query).when(nothing, |d| d.border_color(theme.danger)))
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .text_color(if nothing { theme.danger } else { theme.muted })
+                            .when(count > 0, |d| d.child(format!("{now} of {count}")))
+                            .when(nothing, |d| d.child("Not found")),
+                    )
+                    .child(tool("chevron-up", "Previous  Shift+Enter", count > 0, |this, _, cx| this.find_step(false, cx)))
+                    .child(tool("chevron-down", "Next  Enter", count > 0, |this, _, cx| this.find_step(true, cx)))
+                    .child(tool("x", "Close  Escape", true, |this, window, cx| this.close_find(window, cx))),
+            )
+            .when(replacing, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pl(px(30.))
+                        .child(field(&find.new))
+                        .child(button("Replace", false))
+                        .child(button("All", true).tooltip(tip("Replace all  Ctrl+Enter"))),
+                )
+            });
+        // Narrower where there is less room, so that it stays on its side of a split.
+        div().absolute().top(px(4.)).left(px(8.)).right(px(16.)).flex().justify_end().child(bar)
+    }
+
+    fn render_tags(&self, cx: &Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let small = |text: String| {
+            div().flex_1().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.muted).child(text)
+        };
+        let head = || div().flex().flex_none().items_center().h(px(38.)).pl_4().pr_2();
+        let current = self.current_path().filter(|path| is_note(path));
+        let at = Some(self.pane_at).filter(|_| self.pane == Some(Pane::Tags));
+        let row = |id: (&'static str, usize), chosen: bool| {
+            div()
+                .id(id)
+                .group("tag")
+                .flex_none()
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if chosen { theme.accent } else { transparent_black() })
+                .text_size(px(13.5))
+                .line_height(px(20.))
+                .text_color(theme.muted)
+                .hover(|d| d.bg(theme.hover).text_color(theme.text))
+        };
+        let list = |slot: usize, rows: Vec<Stateful<Div>>| {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id(("tag-list", slot))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.tag_scroll[slot])
+                        .px_2()
+                        .pb_2()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .child(scrollbar(self.tag_scroll[slot].clone(), self.grabs[slot + 3].clone()))
+        };
+        let tags = self.tags.iter().enumerate().map(|(i, tag)| {
+            let on = self.is_chosen(&tag.name);
+            let (click, more) = (tag.name.clone(), tag.name.clone());
+            let depth = tag.name.matches('/').count();
+            // Those above it are in the list too.
+            let name = tag.name.rsplit('/').next().unwrap_or_default().to_string();
+            row(("tag", i), at == Some(i))
+                .pl(px(8. + 16. * depth as f32))
+                .when(on, |d| d.bg(theme.accent_soft).text_color(theme.text))
+                .child(icon("tag", 13., if on { theme.accent } else { theme.faint }))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .when(!self.chosen_tags.is_empty() && !(on && self.chosen_tags.len() == 1), |d| {
+                    d.child(
+                        div()
+                            .id("more")
+                            .invisible()
+                            .group_hover("tag", |d| d.visible())
+                            .rounded_sm()
+                            .hover(|d| d.bg(theme.active))
+                            .child(icon(if on { "minus" } else { "plus" }, 14., theme.muted))
+                            .tooltip(tip(if on { "No longer this one" } else { "Only notes that also have this one" }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.run(Cmd::ChooseTag(more.clone(), true), window, cx)
+                            })),
+                    )
+                })
+                .child(div().text_size(px(11.5)).text_color(theme.faint).child(tag.count.to_string()))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.run(Cmd::ChooseTag(click.clone(), event.modifiers().secondary(cx)), window, cx)
+                }))
+        });
+        let notes = self.tagged.iter().enumerate().map(|(i, path)| {
+            let (click, menu) = (path.clone(), Self::note_menu(path));
+            let folder = path.parent().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+            row(("tagged", i), at == Some(self.tags.len() + i))
+                .when(current.as_ref() == Some(path), |d| d.bg(theme.accent_soft).text_color(theme.text))
+                .child(div().flex_1().min_w_0().truncate().child(stem(path)))
+                .child(div().max_w(relative(0.4)).truncate().text_size(px(11.5)).text_color(theme.faint).child(folder))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.open(&click, event.modifiers().secondary(cx), window, cx)
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.open_menu(event.position, menu.clone(), cx)
+                }))
+        });
+        let own = current.as_ref().map(|path| {
+            let text = self.note_text(path, cx).unwrap_or_default();
+            div()
+                .flex_none()
+                .pb_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(head().child(small("This note".into())).child(self.button("plus", "Tag this note", false, Cmd::TagCurrent, cx)))
+                .when(self.own_tags.is_empty(), |d| d.child(div().px_2().child(hint("No tags yet", theme))))
+                .child(div().px_4().flex().flex_wrap().gap_1().children(self.own_tags.iter().enumerate().map(|(i, tag)| {
+                    let (choose, remove) = (Cmd::ChooseTag(tag.clone(), false), Cmd::ToggleTag(path.clone(), tag.clone()));
+                    let removable = tags::change(&text, tag, false).is_some();
+                    div()
+                        .id(("own-tag", i))
+                        .h(px(24.))
+                        .max_w_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .bg(theme.accent_soft)
+                        .text_size(px(12.5))
+                        .text_color(theme.text)
+                        .child(div().min_w_0().truncate().child(tag.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // Shown rather than let go of when it is chosen already.
+                            if !matches!(&choose, Cmd::ChooseTag(tag, _) if this.is_chosen(tag)) {
+                                this.run(choose.clone(), window, cx);
+                            }
+                            this.show_tag();
+                        }))
+                        .when(removable, |d| {
+                            d.child(
+                                div()
+                                    .id("remove")
+                                    .rounded_full()
+                                    .hover(|d| d.bg(theme.active))
+                                    .child(icon("x", 12., theme.muted))
+                                    .tooltip(tip("Remove from this note"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.run(remove.clone(), window, cx)
+                                    })),
+                            )
+                        })
+                })))
+        });
+        let searching = self.searches_tagged(cx);
+        let total = self.tagged.len();
+        let mut found: Vec<&Path> = self.tag_hits.iter().map(|hit| hit.path.as_path()).collect();
+        found.dedup();
+        let count = match total {
+            _ if searching => format!("{} of {total}", found.len()),
+            1 => "1 note".to_string(),
+            _ => format!("{total} notes"),
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(own)
+            .child(head().child(small("All tags".into())))
+            .when(self.tags.is_empty(), |d| {
+                d.child(div().px_2().child(hint("Tag a note, or type # and a word in its text", theme)))
+            })
+            .child(list(0, tags.collect()).min_h(px(64.)))
+            .when(!self.chosen_tags.is_empty(), |d| {
+                let names: Vec<_> = self.chosen_tags.iter().map(|tag| format!("#{tag}")).collect();
+                d.child(
+                    div()
+                        .relative()
+                        // What was chosen, as long as some of the tags still show.
+                        .h(relative(self.settings.tag_notes))
+                        .flex_shrink(1.)
+                        .min_h(px(140.))
+                        .flex()
+                        .flex_col()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            head()
+                                .child(small(names.join(" + ")))
+                                .child(div().flex_none().pr_1().text_size(px(12.)).text_color(theme.faint).child(count))
+                                .child(self.pane_tab("x", "Show no notes", false, cx, |this, window, cx| {
+                                    this.chosen_tags.clear();
+                                    this.refresh_tags(cx);
+                                    if this.tag_search.read(cx).focus.is_focused(window) {
+                                        this.focus_active(window, cx);
+                                    }
+                                })),
+                        )
+                        .child(search_field(&self.tag_search, theme).mt_0())
+                        .child(self.render_search_in(1, cx))
+                        .map(|d| match searching {
+                            true => d
+                                .when(self.tag_hits.is_empty(), |d| d.child(div().px_2().child(hint("No notes match", theme))))
+                                .child(self.render_mentions(&self.tag_hits, 2, cx)),
+                            false => d
+                                .when(total == 0, |d| d.child(div().px_2().child(hint("No note has all of these", theme))))
+                                .child(list(1, notes.collect())),
+                        })
+                        .child(self.edge(DraggedEdge::Tags, cx)),
+                )
+            })
+    }
+
+    /// The choice below a search field.
+    fn render_search_in(&self, slot: usize, cx: &Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        div().flex_none().flex().gap_1().px_2().pb_1().children(SEARCH_IN.map(|(what, label, help)| {
+            let on = self.settings.search_in[slot] == what;
+            div()
+                .id(label)
+                .h(px(22.))
+                .min_w_0()
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .text_size(px(12.))
+                .text_color(if on { theme.text } else { theme.muted })
+                .when(on, |d| d.bg(theme.accent_soft))
+                .hover(|d| if on { d } else { d.bg(theme.hover) })
+                .child(div().min_w_0().truncate().child(label))
+                .tooltip(tip(format!("{help}  Tab")))
+                // Leaves the caret in the field.
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.look_in(slot, what, cx)))
+        }))
     }
 
     fn edge(&self, side: DraggedEdge, cx: &Context<Self>) -> impl IntoElement {
@@ -2374,13 +3975,18 @@ impl Workspace {
                 DraggedEdge::Left => "left-edge",
                 DraggedEdge::Right => "right-edge",
                 DraggedEdge::Middle => "middle-edge",
+                DraggedEdge::Tags => "tags-edge",
             })
             .absolute()
-            .top_0()
-            .h_full()
-            .w(px(6.))
-            .map(|d| if side == DraggedEdge::Left { d.right(px(-3.)) } else { d.left(px(-3.)) })
-            .cursor(CursorStyle::ResizeLeftRight)
+            .map(|d| match side {
+                DraggedEdge::Tags => d.top(px(-3.)).left_0().w_full().h(px(6.)).cursor(CursorStyle::ResizeUpDown),
+                _ => d.top_0().h_full().w(px(6.)).cursor(CursorStyle::ResizeLeftRight),
+            })
+            .map(|d| match side {
+                DraggedEdge::Left => d.right(px(-3.)),
+                DraggedEdge::Right | DraggedEdge::Middle => d.left(px(-3.)),
+                DraggedEdge::Tags => d,
+            })
             .hover(|d| d.bg(theme.accent_soft))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_drag(side, |_, _, _, cx| cx.new(|_| Label("".into())))
@@ -2421,6 +4027,7 @@ impl Workspace {
         let TreeRow { path, folder, depth } = &self.tree[index];
         let (folder, depth) = (*folder, *depth);
         let current = !folder && self.current_path().as_ref() == Some(path);
+        let chosen = self.pane == Some(Pane::Files) && self.pane_at == index;
         let open = folder && self.expanded.contains(path);
         let mark = match () {
             _ if folder => None,
@@ -2459,6 +4066,8 @@ impl Workspace {
             .text_size(px(13.5))
             .line_height(px(20.))
             .text_color(if current { theme.text } else { theme.muted })
+            .border_1()
+            .border_color(if chosen { theme.accent } else { transparent_black() })
             .when(current, |d| d.bg(theme.accent_soft))
             .hover(|d| if current { d } else { d.bg(theme.hover).text_color(theme.text) })
             .children((0..depth).map(|_| {
@@ -2511,6 +4120,13 @@ impl Workspace {
             .pb_8()
             .flex()
             .flex_col();
+        let (pane, grab, first) = match slot {
+            0 => (Pane::Results, 1, 0),
+            1 => (Pane::Backlinks, 2, 0),
+            // Below the tags, which come first.
+            _ => (Pane::Tags, 5, self.tags.len()),
+        };
+        let chosen = self.pane_at.checked_sub(first).filter(|_| self.pane == Some(pane));
         let mut previous: Option<&Path> = None;
         for (i, mention) in mentions.iter().enumerate() {
             let (path, offset) = (mention.path.clone(), mention.offset);
@@ -2528,6 +4144,7 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .rounded_md()
+                        .when(chosen == Some(i) && mention.snippet.is_empty(), |d| d.bg(theme.accent_soft))
                         .text_size(px(13.5))
                         .text_color(theme.text)
                         .hover(|d| d.bg(theme.hover))
@@ -2557,7 +4174,7 @@ impl Workspace {
                     .py_1()
                     .rounded_md()
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(if chosen == Some(i) { theme.accent } else { theme.border })
                     .bg(theme.bg)
                     .text_size(px(12.5))
                     .line_height(px(18.))
@@ -2573,7 +4190,7 @@ impl Workspace {
             .min_h_0()
             .child(list)
             .when(!mentions.is_empty(), |d| {
-                d.child(scrollbar(self.side_scroll[slot].clone(), self.grabs[slot + 1].clone()))
+                d.child(scrollbar(self.side_scroll[slot].clone(), self.grabs[grab].clone()))
             })
     }
 
@@ -2642,14 +4259,18 @@ impl Workspace {
                         .id("outline")
                         .size_full()
                         .overflow_y_scroll()
+                        .track_scroll(&self.outline_scroll)
                         .px_2()
                         .pb_8()
                         .when(self.outline.is_empty(), |d| d.child(hint("Headings will show up here", theme)))
-                        .children(self.outline.iter().map(|(line, level, title)| {
+                        .children(self.outline.iter().enumerate().map(|(i, (line, level, title))| {
                             let line = *line;
+                            let chosen = self.pane == Some(Pane::Outline) && self.pane_at == i;
                             div()
                                 .id(("heading", line))
                                 .h(px(27.))
+                                .flex_none()
+                                .when(chosen, |d| d.bg(theme.accent_soft))
                                 .flex()
                                 .items_center()
                                 .pr_2()
@@ -2740,6 +4361,7 @@ impl Workspace {
             .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.enter_side(right, window, cx)))
             .child(self.render_tabs(right, client, cx))
             .child(content)
+            .when(self.settings.vim && self.has_vault() && right == self.side(), |d| d.child(self.render_mode(cx)))
             .when(cx.has_active_drag(), |d| d.child(zone(right || !split)))
     }
 
@@ -2895,6 +4517,56 @@ impl Workspace {
             .children(facts)
     }
 
+    /// The strip in the other corner: the mode, keys pressed so far, and the line for commands.
+    fn render_mode(&self, cx: &Context<Self>) -> Div {
+        let theme = Theme::get(cx);
+        let strip = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_tr_lg()
+            .border_t_1()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .text_size(px(12.))
+            .text_color(theme.muted);
+        if let Some(prompt) = &self.prompt {
+            return strip
+                .h(px(34.))
+                .w(px(340.))
+                .text_size(px(14.))
+                .text_color(theme.text)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().text_color(theme.accent).child(prompt.kind.to_string()))
+                .child(div().flex_1().min_w_0().line_height(px(20.)).child(prompt.input.clone()));
+        }
+        let note = self.tabs.get(self.active).filter(|t| t.path.as_deref().is_some_and(is_note));
+        let mode = match (self.pane, note) {
+            (Some(Pane::Files), _) => "Files",
+            (Some(Pane::Results), _) => "Results",
+            (Some(Pane::Tags), _) => "Tags",
+            (Some(Pane::Backlinks), _) => "Links",
+            (Some(Pane::Outline), _) => "Outline",
+            (None, Some(tab)) => tab.body.read(cx).vim_mode(),
+            (None, None) => "",
+        };
+        let color = match mode {
+            "Insert" => theme.accent,
+            "Visual" | "Visual lines" => theme.gold,
+            _ => theme.muted,
+        };
+        strip
+            .when(mode.is_empty() && self.shown_keys.is_empty(), |d| d.invisible())
+            .child(div().text_color(color).child(mode))
+            .when(!self.shown_keys.is_empty(), |d| d.child(div().text_color(theme.text).child(self.shown_keys.clone())))
+    }
+
     fn render_pdf(&self, tab: &Tab, path: &Path, view: &Entity<PdfView>, cx: &Context<Self>) -> Div {
         let pdf = view.read(cx);
         let links = self.backlinks.len();
@@ -3002,7 +4674,7 @@ impl Workspace {
         let (reading, scroll, grab) = (body.reading, body.scroll.clone(), body.grab.clone());
         let mut menu = Self::note_menu(path);
         let mark = if self.image_wikilinks { "check" } else { "square" };
-        menu.insert(4, (mark, "Wikilinks for images", Cmd::ToggleImageLinks));
+        menu.insert(5, (mark, "Wikilinks for images", Cmd::ToggleImageLinks));
         let view = if reading {
             self.button("pen-line", "Edit", false, Cmd::ToggleReading, cx)
         } else {
@@ -3059,7 +4731,8 @@ impl Workspace {
                                     .child(tab.body.clone()),
                             ),
                     )
-                    .child(scrollbar(scroll.clone(), grab)),
+                    .child(scrollbar(scroll.clone(), grab))
+                    .children(self.find.as_ref().filter(|find| find.tab == tab.id).map(|find| self.render_find(find, tab, cx))),
             )
             .child(Self::render_status(facts, theme))
     }
@@ -3081,7 +4754,7 @@ impl Workspace {
                 .hover(|d| d.bg(theme.hover))
                 .child(icon(name, 16., theme.accent))
                 .child(div().flex_1().child(label))
-                .children(shortcut(&cmd).map(|k| div().text_size(px(12.)).text_color(theme.faint).child(k)))
+                .children(keys::hint(&cmd, &self.settings).map(|k| div().text_size(px(12.)).text_color(theme.faint).child(k)))
                 .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
         };
         div()
@@ -3176,6 +4849,9 @@ impl Workspace {
                                     .rounded_md()
                                     .when(i == picker.selected, |d| d.bg(theme.accent_soft))
                                     .hover(|d| d.bg(theme.hover))
+                                    .when(matches!(picker.kind, Pick::Tags(_)), |d| {
+                                        d.child(icon(if item.on { "check" } else { "tag" }, 15., if item.on { theme.accent } else { theme.faint }))
+                                    })
                                     .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
                                     .child(
                                         div()
@@ -3193,9 +4869,8 @@ impl Workspace {
 
     fn render_settings(&self, panel: &Panel, cx: &Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
-        let mut sections: Vec<&'static str> = OPTIONS.iter().map(|o| o.section).collect();
-        sections.dedup();
-        let rows = OPTIONS.iter().enumerate().filter(|(_, o)| o.section == panel.section && (o.shown)(&self.settings));
+        let items = self.panel_items(panel, cx);
+        let listed = panel.section == SHORTCUTS || panel.section == VIM && self.settings.vim;
         div()
             .id("settings-backdrop")
             .absolute()
@@ -3241,7 +4916,7 @@ impl Workspace {
                             .border_r_1()
                             .border_color(theme.border)
                             .child(div().px_2().pb_2().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-                            .children(sections.into_iter().map(|section| {
+                            .children(sections().into_iter().map(|section| {
                                 let on = section == panel.section;
                                 div()
                                     .id(section)
@@ -3255,11 +4930,7 @@ impl Workspace {
                                     .hover(|d| d.bg(theme.hover))
                                     .child(section)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(panel) = &mut this.panel {
-                                            panel.section = section;
-                                            panel.scroll = ScrollHandle::new();
-                                        }
-                                        cx.notify();
+                                        this.show_section(section, cx);
                                     }))
                             })),
                     )
@@ -3282,6 +4953,28 @@ impl Workspace {
                                     .text_size(px(18.))
                                     .font_weight(FontWeight::BOLD)
                                     .child(panel.section)
+                                    .child(div().flex_1())
+                                    .when(listed, |d| {
+                                        d.child(
+                                            div()
+                                                .w(px(210.))
+                                                .h(px(30.))
+                                                .mr_2()
+                                                .px_2()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.bg)
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .child(icon("search", 13., theme.faint))
+                                                .child(div().flex_1().min_w_0().line_height(px(20.)).child(panel.filter.clone())),
+                                        )
+                                    })
                                     .child(self.button("x", "Close", false, Cmd::Dismiss, cx)),
                             )
                             .child(
@@ -3293,28 +4986,164 @@ impl Workspace {
                                     .track_scroll(&panel.scroll)
                                     .px_6()
                                     .pb_4()
-                                    .children(rows.map(|(i, setting)| {
-                                        div()
-                                            .py_3()
-                                            .flex()
-                                            .items_center()
-                                            .gap_4()
-                                            .border_b_1()
-                                            .border_color(theme.border)
-                                            .child(
-                                                div().flex_1().min_w_0().child(setting.title).when(
-                                                    !setting.help.is_empty(),
-                                                    |d| {
-                                                        let help = div().text_size(px(12.5)).text_color(theme.muted);
-                                                        d.child(help.child(setting.help))
-                                                    },
-                                                ),
-                                            )
-                                            .child(self.render_control(i, panel, cx))
-                                    })),
+                                    .when(items.is_empty(), |d| d.child(hint("Nothing with that name or key", theme)))
+                                    .children(items.iter().enumerate().map(|(at, item)| self.render_item(at, *item, panel, cx))),
                             ),
                     ),
             )
+    }
+
+    /// A line of the settings.
+    fn render_item(&self, at: usize, item: Item, panel: &Panel, cx: &Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let line = div()
+            .px_2()
+            .mx(px(-8.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .when(panel.cursor == Some(at), |d| d.bg(theme.accent_soft));
+        match item {
+            Item::Heading(title) => div()
+                .flex_none()
+                .pt_4()
+                .pb_1()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.accent)
+                .child(title)
+                .into_any_element(),
+            Item::Option(i) => {
+                let setting = &OPTIONS[i];
+                line.py_3()
+                    .child(div().flex_1().min_w_0().child(setting.title).when(!setting.help.is_empty(), |d| {
+                        d.child(div().text_size(px(12.5)).text_color(theme.muted).child(setting.help))
+                    }))
+                    .child(self.render_control(i, panel, cx))
+                    .into_any_element()
+            }
+            Item::Keys(row) => {
+                let keys = row.keys(&self.settings);
+                let recording = panel.recording.as_ref().filter(|recording| recording.row == row);
+                let chip = |text: String| {
+                    div()
+                        .px_2()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.bg)
+                        .text_size(px(12.5))
+                        .child(text)
+                };
+                if let Some(asks) = recording.and_then(|recording| recording.asks.as_ref()) {
+                    let new: Vec<_> = asks.keys.iter().map(|key| keys::shown(key)).collect();
+                    let from = match asks.from.as_slice() {
+                        [one] => format!("“{one}”"),
+                        [one, two] => format!("“{one}” and “{two}”"),
+                        [one, rest @ ..] => format!("“{one}” and {} more", rest.len()),
+                        [] => String::new(),
+                    };
+                    let answer = |label: &'static str, yes: bool, cmd: Cmd| {
+                        div()
+                            .id(label)
+                            .px_3()
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if yes { theme.accent } else { theme.border })
+                            .when(yes, |d| d.bg(theme.accent).text_color(theme.on_accent))
+                            .hover(|d| d.opacity(0.8))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
+                    };
+                    return line
+                        .py_2()
+                        .bg(theme.accent_soft)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(row.title())
+                                .child(div().pt_1().child(format!("{} is already used for {from}.", new.join(" or "))))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.muted)
+                                        .child("If you use it here, it stops working there. Enter agrees, Escape cancels."),
+                                )
+                                .child(
+                                    div()
+                                        .pt_2()
+                                        .flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(answer("Cancel", false, Cmd::KeepKeys))
+                                        .child(answer("Use it here", true, Cmd::TakeKeys)),
+                                ),
+                        )
+                        .into_any_element();
+                }
+                line.h(px(40.))
+                    .child(div().flex_1().min_w_0().truncate().child(row.title()))
+                    .when(row.is_changed(&self.settings) && recording.is_none(), |d| {
+                        d.child(self.button("undo", "Back to the usual keys", false, Cmd::ResetKeys(row), cx))
+                    })
+                    .child(
+                        div()
+                            .id(("keys", at))
+                            .flex_none()
+                            .flex()
+                            .gap_1()
+                            .rounded_md()
+                            .hover(|d| d.opacity(0.8))
+                            .map(|d| match recording {
+                                Some(Recording { keys, .. }) => {
+                                    let text = match keys.is_empty() {
+                                        true => "Press the new keys".into(),
+                                        false => format!("{} …", keys::shown(&keys.join(" "))),
+                                    };
+                                    d.child(chip(text).border_color(theme.accent).text_color(theme.accent))
+                                }
+                                None if keys.is_empty() => d.child(chip("None".into()).text_color(theme.faint)),
+                                None => d.children(keys.iter().map(|key| chip(keys::shown(key)))),
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| this.run(Cmd::Record(row), window, cx))),
+                    )
+                    .into_any_element()
+            }
+            Item::ResetAll => line
+                .py_3()
+                .child(div().flex_1().min_w_0().child("Click keys to change them").child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.muted)
+                        .child("Then press the new ones. Backspace leaves none, Escape keeps the old ones."),
+                ))
+                .child(
+                    div()
+                        .id("reset-keys")
+                        .px_3()
+                        .h(px(30.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .hover(|d| d.bg(theme.hover))
+                        .child("Reset all")
+                        .on_click(cx.listener(|this, _, window, cx| this.run(Cmd::ResetAllKeys, window, cx))),
+                )
+                .into_any_element(),
+        }
     }
 
     fn render_control(&self, option: usize, panel: &Panel, cx: &Context<Self>) -> AnyElement {
@@ -3446,6 +5275,48 @@ impl Workspace {
     }
 }
 
+/// The sections of the settings, in order.
+fn sections() -> Vec<&'static str> {
+    let mut sections: Vec<&'static str> = OPTIONS.iter().map(|o| o.section).collect();
+    sections.dedup();
+    let at = sections.iter().position(|section| *section == VIM).unwrap_or(sections.len());
+    sections.insert(at, SHORTCUTS);
+    sections
+}
+
+/// What Vim keys do in a PDF.
+fn pdf_op(act: Act) -> Option<pdf::Op> {
+    Some(match act {
+        Act::Motion(Motion::Down | Motion::NextLine) | Act::Scroll(Scroll::LineDown) => pdf::Op::Down,
+        Act::Motion(Motion::Up | Motion::PreviousLine) | Act::Scroll(Scroll::LineUp) => pdf::Op::Up,
+        Act::Motion(Motion::Left) => pdf::Op::Left,
+        Act::Motion(Motion::Right) => pdf::Op::Right,
+        Act::Motion(Motion::Top) => pdf::Op::Top,
+        Act::Motion(Motion::Bottom) => pdf::Op::Bottom,
+        Act::Scroll(Scroll::HalfDown | Scroll::PageDown) => pdf::Op::PageDown,
+        Act::Scroll(Scroll::HalfUp | Scroll::PageUp) => pdf::Op::PageUp,
+        Act::Operator(Operator::Yank) => pdf::Op::Copy,
+        _ => return None,
+    })
+}
+
+fn search_field(field: &Entity<Editor>, theme: &Theme) -> Div {
+    div()
+        .m_2()
+        .px_2()
+        .h(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.bg)
+        .child(icon("search", 14., theme.faint))
+        .child(div().flex_1().min_w_0().line_height(px(20.)).child(field.clone()))
+}
+
 fn hint(text: &'static str, theme: &Theme) -> Div {
     div().px_2().py_1().text_size(px(13.)).text_color(theme.faint).child(text)
 }
@@ -3572,9 +5443,15 @@ impl Render for Workspace {
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedEdge>, window, cx| {
                 let x = f32::from(event.event.position.x);
                 let width = f32::from(window.viewport_size().width);
+                let height = f32::from(window.viewport_size().height);
                 match event.drag(cx) {
                     DraggedEdge::Left => this.settings.left = (x - 44.).clamp(180., 480.),
                     DraggedEdge::Right => this.settings.right = (width - x).clamp(200., 480.),
+                    // Below the strip with the icons.
+                    DraggedEdge::Tags => {
+                        let share = (height - f32::from(event.event.position.y)) / (height - 40.);
+                        this.settings.tag_notes = share.clamp(0.1, 0.9);
+                    }
                     DraggedEdge::Middle => this.split = ((x - this.middle.0) / this.middle.1).clamp(0.1, 0.9),
                 }
                 cx.notify();
@@ -3610,8 +5487,5 @@ impl Render for Workspace {
 /// Everything a window needs before it opens.
 pub fn init(cx: &mut App) {
     cx.text_system().add_fonts(crate::assets::fonts()).expect("bundled fonts load");
-    crate::editor::bind_keys(cx);
-    crate::pdf::bind_keys(cx);
-    board::bind_keys(cx);
-    bind_keys(cx);
+    rebind(&Settings::default(), cx);
 }

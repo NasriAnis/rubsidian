@@ -1,10 +1,13 @@
 //! A text editor entity. `Mode::Document` is the live-preview Markdown editor,
 //! `Mode::Field` a single-line input used for titles, search and pickers.
+use crate::find::Finding;
+use crate::insert::Insert;
 use crate::markdown::{self, Block, Context as LineContext, Kind, Marker, Target, flag};
 use crate::settings::TextPlace;
 use crate::drawing;
 use crate::vault::is_drawing;
 use crate::theme::{Theme, UI_FONT};
+use crate::vim::Vim;
 use gpui::{prelude::*, *};
 use crate::ui::{Grab, bind};
 use std::cell::RefCell;
@@ -51,6 +54,7 @@ pub enum Op {
     Code,
     ToggleTask,
     InsertTable,
+    Insert(Insert),
     Table(TableOp),
     Cancel,
 }
@@ -70,7 +74,8 @@ pub enum TableOp {
 #[action(namespace = editor, no_json)]
 pub struct Edit(pub Op);
 
-pub fn bind_keys(cx: &mut App) {
+/// The keys for editing text that always stay the same.
+pub fn fixed_keys() -> Vec<(String, Op)> {
     use Move::*;
     use Op::*;
     let mut keys = Vec::new();
@@ -112,14 +117,15 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-z", Undo),
         ("secondary-shift-z", Redo),
         ("secondary-y", Redo),
-        ("secondary-b", Bold),
-        ("secondary-i", Italic),
-        ("secondary-l", ToggleTask),
         ("escape", Cancel),
     ] {
         keys.push((key.to_string(), op));
     }
-    let keys: Vec<_> = keys.iter().map(|(key, op)| bind(key, Edit(*op), "Editor", cx)).collect();
+    keys
+}
+
+pub fn bind_keys(cx: &mut App) {
+    let keys: Vec<_> = fixed_keys().iter().map(|(key, op)| bind(key, Edit(*op), "Editor", cx)).collect();
     cx.bind_keys(keys);
 }
 
@@ -148,11 +154,22 @@ pub enum Attachment {
     File(PathBuf),
 }
 
+/// What is being typed that can be completed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Complete {
+    /// After `[[`.
+    Note,
+    /// After `![[`: pictures and drawings.
+    Picture,
+    Tag,
+}
+
 /// What the document needs to know about the vault around it.
 pub struct Links {
     pub exists: Box<dyn Fn(&str) -> bool>,
     pub image: Box<dyn Fn(&str) -> Option<PathBuf>>,
-    pub complete: Box<dyn Fn(&str) -> Vec<String>>,
+    /// What fits what was typed so far.
+    pub complete: Box<dyn Fn(&str, Complete) -> Vec<String>>,
 }
 
 struct Change {
@@ -161,18 +178,30 @@ struct Change {
     new: String,
     before: Range<usize>,
     typing: bool,
+    /// Changes in a row with the same number are one step.
+    group: Option<usize>,
 }
 
 /// What can be undone. Two views of one note share it, since places in it are places in the text.
 #[derive(Default)]
-struct History {
+pub(crate) struct History {
     undo: Vec<Change>,
     redo: Vec<Change>,
+    groups: usize,
+}
+
+impl History {
+    /// A number for changes that are undone together.
+    pub(crate) fn group(&mut self) -> usize {
+        self.groups += 1;
+        self.groups
+    }
 }
 
 pub(crate) struct Suggest {
-    /// Where the text after `[[` starts.
+    /// Where the text after `[[` or `#` starts.
     from: usize,
+    kind: Complete,
     items: Vec<String>,
     selected: usize,
 }
@@ -194,8 +223,8 @@ struct Visual {
 }
 
 /// One laid-out source line.
-struct Row {
-    line: markdown::Line,
+pub(crate) struct Row {
+    pub(crate) line: markdown::Line,
     /// The whole line, unwrapped: the source of horizontal positions.
     layout: ShapedLine,
     visuals: Vec<Visual>,
@@ -205,7 +234,7 @@ struct Row {
     line_height: Pixels,
     height: Pixels,
     /// Images and where they are within the row.
-    images: Vec<(PathBuf, Bounds<Pixels>)>,
+    pub(crate) images: Vec<(PathBuf, Bounds<Pixels>)>,
     /// Font size of the block formula, reduced when it would not fit.
     display: Option<Pixels>,
     /// Outer column widths of a table row.
@@ -412,18 +441,20 @@ pub struct Editor {
     pub(crate) starts: Vec<usize>,
     pub(crate) contexts: Vec<LineContext>,
     pub(crate) selected: Range<usize>,
-    reversed: bool,
-    marked: Option<Range<usize>>,
+    pub(crate) reversed: bool,
+    pub(crate) marked: Option<Range<usize>>,
     pub(crate) goal_x: Option<Pixels>,
-    history: Rc<RefCell<History>>,
+    pub(crate) history: Rc<RefCell<History>>,
+    pub(crate) vim: Vim,
     pub(crate) suggest: Option<Suggest>,
-    rows: Vec<Rc<Row>>,
+    pub(crate) finding: Option<Finding>,
+    pub(crate) rows: Vec<Rc<Row>>,
     tops: Vec<Pixels>,
     cache: HashMap<u64, Rc<Row>>,
     /// Column widths of the tables in the note.
     tables: HashMap<u64, Rc<Vec<Pixels>>>,
-    width: Pixels,
-    bounds: Bounds<Pixels>,
+    pub(crate) width: Pixels,
+    pub(crate) bounds: Bounds<Pixels>,
     pub(crate) reveal: Option<usize>,
     /// A place in the text and how far below the top of the page it is to stay.
     anchor: Option<(usize, Pixels)>,
@@ -478,7 +509,9 @@ impl Editor {
             marked: None,
             goal_x: None,
             history: Default::default(),
+            vim: Vim::default(),
             suggest: None,
+            finding: None,
             rows: vec![],
             tops: vec![],
             cache: HashMap::new(),
@@ -573,6 +606,25 @@ impl Editor {
         cx.notify();
     }
 
+    /// A change that did not come from typing, such as a tag being added. The caret and the text on
+    /// screen stay where they are, and it also works in the reading view.
+    pub fn change_elsewhere(&mut self, range: Range<usize>, new: &str, cx: &mut Context<Self>) {
+        let anchor = self.anchor.or_else(|| self.top_of_view());
+        let (selected, reversed, reading) = (self.selected.clone(), self.reversed, self.reading);
+        let moved = |at: usize| match at {
+            _ if at < range.start => at,
+            _ if at >= range.end => at - range.end + range.start + new.len(),
+            _ => range.start,
+        };
+        self.reading = false;
+        self.replace(range.clone(), new, false, cx);
+        self.reading = reading;
+        self.selected = self.snap(self.boundary(moved(selected.start)))..self.snap(self.boundary(moved(selected.end)));
+        self.reversed = reversed;
+        self.anchor = anchor.map(|(at, y)| (self.boundary(moved(at)), y));
+        (self.reveal, self.suggest) = (None, None);
+    }
+
     /// The place in the text that the view starts at.
     pub fn top(&self) -> usize {
         self.top_of_view().map_or(0, |(at, _)| at)
@@ -596,6 +648,9 @@ impl Editor {
             Mode::Document => markdown::contexts(&self.text),
             Mode::Field => vec![],
         };
+        if let Some(finding) = &mut self.finding {
+            finding.update(&self.text);
+        }
     }
 
     /// Forget cached layouts, after the theme or the vault changed.
@@ -624,7 +679,7 @@ impl Editor {
         self.jump(end.max(start), cx);
     }
 
-    fn boundary(&self, offset: usize) -> usize {
+    pub(crate) fn boundary(&self, offset: usize) -> usize {
         let mut offset = offset.min(self.text.len());
         while !self.text.is_char_boundary(offset) {
             offset -= 1;
@@ -692,6 +747,7 @@ impl Editor {
             new: new.clone(),
             before: self.selected.clone(),
             typing,
+            group: self.vim.group,
         };
         self.text.replace_range(range.clone(), &new);
         let mut history = self.history.borrow_mut();
@@ -701,6 +757,7 @@ impl Editor {
             Some(last)
                 if typing
                     && last.typing
+                    && last.group == change.group
                     && change.old.is_empty()
                     && last.at + last.new.len() == change.at
                     && !(new.starts_with(char::is_whitespace) && !last.new.ends_with(char::is_whitespace)) =>
@@ -715,6 +772,7 @@ impl Editor {
 
     fn after_edit(&mut self, selected: Range<usize>, cx: &mut Context<Self>) {
         self.reparse();
+        self.vim.changed = true;
         self.frozen = None;
         self.selected = selected;
         self.reversed = false;
@@ -726,29 +784,40 @@ impl Editor {
         cx.notify();
     }
 
-    fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
+    /// Takes back a step, or does it again. Returns where the text changed.
+    pub(crate) fn step_history(&mut self, back: bool, cx: &mut Context<Self>) -> Option<usize> {
         if self.reading {
-            return;
+            return None;
         }
         let history = self.history.clone();
         let mut history = history.borrow_mut();
-        let Some(change) = (if back { history.undo.pop() } else { history.redo.pop() }) else { return };
-        let (from, to) = if back { (&change.new, &change.old) } else { (&change.old, &change.new) };
-        self.text.replace_range(change.at..change.at + from.len(), to);
-        let end = change.at + to.len();
-        let selected = if back { change.before.clone() } else { end..end };
-        if back { history.redo.push(change) } else { history.undo.push(change) }
+        let mut done: Option<(usize, usize, Option<usize>, Range<usize>)> = None;
+        loop {
+            let from = if back { &mut history.undo } else { &mut history.redo };
+            let Some(change) = from.pop_if(|change| done.as_ref().is_none_or(|d| d.2.is_some() && d.2 == change.group)) else {
+                break;
+            };
+            let (from, to) = if back { (&change.new, &change.old) } else { (&change.old, &change.new) };
+            self.text.replace_range(change.at..change.at + from.len(), to);
+            let end = change.at + to.len();
+            let selected = if back { change.before.clone() } else { end..end };
+            done = Some((change.at, end, change.group, selected));
+            if back { history.redo.push(change) } else { history.undo.push(change) }
+        }
         drop(history);
+        let (at, end, _, selected) = done?;
         self.marked = None;
         self.after_edit(selected, cx);
         if self.selected.is_empty() && !self.on_table_rule(self.line_of(end.min(self.text.len()))) {
             let at = self.snap(self.selected.end);
             self.selected = at..at;
         }
+        Some(at)
     }
 
     /// Wraps the selection in `mark`, or unwraps it when already wrapped.
-    fn toggle_wrap(&mut self, mark: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_wrap(&mut self, mark: &str, cx: &mut Context<Self>) {
+        self.vim_step_behind();
         let Range { start, end } = self.selected.clone();
         let n = mark.len();
         let cell = |at| self.cell_at(at).map(|cell| (cell.line, cell.column));
@@ -763,6 +832,9 @@ impl Editor {
             let wrapped = format!("{mark}{}{mark}", &self.text[start..end]);
             self.replace(start..end, &wrapped, false, cx);
             self.selected = start + n..end + n;
+            if start == end {
+                self.vim_start_insert(cx);
+            }
         }
         self.suggest = None;
     }
@@ -788,7 +860,7 @@ impl Editor {
         }
     }
 
-    fn shift_lines(&mut self, deeper: bool, cx: &mut Context<Self>) {
+    pub(crate) fn shift_lines(&mut self, deeper: bool, cx: &mut Context<Self>) {
         let (first, last) = (self.line_of(self.selected.start), self.line_of(self.selected.end));
         let single = first == last;
         if deeper && single && markdown::continuation(self.line_text(first)).is_none() {
@@ -836,20 +908,34 @@ impl Editor {
         }
     }
 
-    fn update_suggestions(&mut self) {
+    pub(crate) fn update_suggestions(&mut self) {
         self.suggest = None;
         let Some(links) = self.links.clone().filter(|_| self.selected.is_empty() && !self.reading) else { return };
         let head = self.head();
         let start = self.starts[self.line_of(head)];
         let before = &self.text[start..head];
+        if let Some(hash) = before.rfind('#')
+            && before[..hash].chars().next_back().is_none_or(char::is_whitespace)
+            && !matches!(self.contexts[self.line_of(head)].block, Block::Code { .. } | Block::Math { .. } | Block::Front)
+        {
+            let query = &before[hash + 1..];
+            let typing = !query.is_empty() && query.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'));
+            let items = if typing { (links.complete)(query, Complete::Tag) } else { vec![] };
+            // Nothing is in the way of Enter when the tag is all there.
+            if !items.is_empty() && !items.iter().any(|item| item == query) {
+                self.suggest = Some(Suggest { from: start + hash + 1, kind: Complete::Tag, items, selected: 0 });
+                return;
+            }
+        }
         let Some(open) = before.rfind("[[") else { return };
         let query = &before[open + 2..];
         if query.contains("]]") || query.contains(['|', '#']) {
             return;
         }
-        let items = (links.complete)(query);
+        let kind = if before[..open].ends_with('!') { Complete::Picture } else { Complete::Note };
+        let items = (links.complete)(query, kind);
         if !items.is_empty() {
-            self.suggest = Some(Suggest { from: start + open + 2, items, selected: 0 });
+            self.suggest = Some(Suggest { from: start + open + 2, kind, items, selected: 0 });
         }
     }
 
@@ -857,6 +943,11 @@ impl Editor {
         let Some(suggest) = self.suggest.take() else { return };
         let Some(item) = suggest.items.get(index) else { return };
         let head = self.head();
+        if suggest.kind == Complete::Tag {
+            self.replace(suggest.from..head, item, false, cx);
+            self.suggest = None;
+            return;
+        }
         let line_end = self.line_end(self.line_of(head));
         let end = if self.text[head..line_end].starts_with("]]") { head + 2 } else { head };
         self.replace(suggest.from..end, &format!("{item}]]"), false, cx);
@@ -865,7 +956,7 @@ impl Editor {
 
     // ---- movement ---------------------------------------------------------
 
-    fn target(&mut self, to: Move, window: &mut Window, cx: &mut Context<Self>) -> usize {
+    pub(crate) fn target(&mut self, to: Move, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let head = self.head();
         if !matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown) {
             self.goal_x = None;
@@ -947,12 +1038,12 @@ impl Editor {
         }
     }
 
-    fn row_at(&self, y: Pixels) -> usize {
+    pub(crate) fn row_at(&self, y: Pixels) -> usize {
         self.tops.partition_point(|top| *top <= y).saturating_sub(1).min(self.rows.len().saturating_sub(1))
     }
 
     /// `at` is relative to the document's origin.
-    fn offset_in_row(&self, row: usize, at: Point<Pixels>) -> usize {
+    pub(crate) fn offset_in_row(&self, row: usize, at: Point<Pixels>) -> usize {
         // The rule under a table's header is only a line; it takes no clicks.
         let rule = self.rows.get(row).is_some_and(|r| r.line.kind == Kind::TableRule);
         let row = row - rule as usize;
@@ -967,7 +1058,7 @@ impl Editor {
     }
 
     /// Caret rectangle relative to the document's origin.
-    fn caret_bounds(&self, offset: usize) -> Bounds<Pixels> {
+    pub(crate) fn caret_bounds(&self, offset: usize) -> Bounds<Pixels> {
         let line = self.line_of(offset);
         let Some(row) = self.rows.get(line) else { return Bounds::default() };
         let at = row.caret(offset - self.starts[line]);
@@ -1000,7 +1091,7 @@ impl Editor {
             Op::Go(Move::Down) if field => cx.emit(Event::Next),
             Op::Newline if field => cx.emit(Event::Submit),
             Op::Cancel => cx.emit(Event::Cancel),
-            Op::Indent | Op::Outdent | Op::Bold | Op::Italic | Op::ToggleTask if field => {}
+            Op::Indent | Op::Outdent | Op::Bold | Op::Italic | Op::Code | Op::ToggleTask | Op::InsertTable | Op::Insert(_) | Op::Table(_) if field => {}
             _ => self.perform(*op, window, cx),
         }
     }
@@ -1098,12 +1189,13 @@ impl Editor {
                     self.input(self.selected.clone(), &text, false, cx);
                 }
             }
-            Op::Undo => self.step_history(true, cx),
-            Op::Redo => self.step_history(false, cx),
+            Op::Undo => drop(self.step_history(true, cx)),
+            Op::Redo => drop(self.step_history(false, cx)),
             Op::Bold => self.toggle_wrap("**", cx),
             Op::Italic => self.toggle_wrap("*", cx),
             Op::Code => self.toggle_wrap("`", cx),
             Op::InsertTable => self.insert_table(cx),
+            Op::Insert(what) => self.insert_markdown(what, cx),
             Op::Table(op) => self.table_op(op, cx),
             Op::ToggleTask => self.toggle_task(self.line_of(self.head()), cx),
             Op::Cancel => {}
@@ -1137,6 +1229,10 @@ impl Editor {
         Some(cell.line == self.contexts[cell.line].group.start)
     }
 
+    pub fn selection(&self) -> Option<&str> {
+        self.text.get(self.selected.clone())
+    }
+
     pub fn has_selection(&self) -> bool {
         !self.selected.is_empty()
     }
@@ -1158,7 +1254,7 @@ impl Editor {
         cx.emit(Event::Menu(event.position, picture));
     }
 
-    fn scroll_by(&self, by: Pixels) {
+    pub(crate) fn scroll_by(&self, by: Pixels) {
         let offset = self.scroll.offset();
         let y = (offset.y + by).min(px(0.)).max(-self.scroll.max_offset().y);
         self.scroll.set_offset(point(offset.x, y));
@@ -1286,7 +1382,7 @@ impl Editor {
     // ---- layout -----------------------------------------------------------
 
     /// Lays out every line, reusing cached rows. Returns the total height.
-    fn layout(&mut self, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
+    pub(crate) fn layout(&mut self, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
         if self.width != width {
             if self.anchor.is_none() && self.reveal.is_none() {
                 self.anchor = self.top_of_view();
@@ -1299,6 +1395,8 @@ impl Editor {
         let old = std::mem::take(&mut self.cache);
         let focused = !self.reading && self.focus.is_focused(window);
         let revealing = self.frozen.clone().unwrap_or(Some(self.selected.clone())).filter(|_| focused);
+        // Finding shows the Markdown around a place, as what was found may be in there.
+        let revealing = revealing.or_else(|| self.find_place().filter(|_| !self.reading));
         let show_syntax = revealing.is_some();
         let selected = revealing.unwrap_or(0..0);
         let lines = self.starts.len();
@@ -1900,6 +1998,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.vim_typing() {
+            return;
+        }
         let range = range.map(|r| self.range_from_utf16(&r)).or(self.marked.take()).unwrap_or(self.selected.clone());
         self.marked = None;
         let document = self.mode == Mode::Document;
@@ -1925,7 +2026,7 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reading {
+        if self.reading || !self.vim_typing() {
             return;
         }
         let range = range.map(|r| self.range_from_utf16(&r)).or(self.marked.take()).unwrap_or(self.selected.clone());
@@ -1953,7 +2054,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        !self.reading
+        !self.reading && self.vim_typing()
     }
 }
 
@@ -2100,7 +2201,9 @@ impl Element for Surface {
                 if view.size.height > px(0.) {
                     let margin = px(48.).min(view.size.height / 4.);
                     let over = caret.bottom() + margin - view.bottom();
-                    let under = view.top() + margin - caret.top();
+                    // The find bar covers the top.
+                    let bar = if editor.finding.is_some() { px(72.).min(view.size.height / 4.) } else { px(0.) };
+                    let under = view.top() + margin + bar - caret.top();
                     if over > px(0.) || under > px(0.) {
                         let by = if over > px(0.) { -over } else { under };
                         let offset = editor.scroll.offset();
@@ -2176,10 +2279,18 @@ impl Element for Surface {
                         let to = editor.selected.end.min(end) - start;
                         (from..to, editor.selected.end > end)
                     });
-                (i, editor.rows[i].clone(), editor.tops[i], context, selected)
+                let marks = editor.marks(i, cx);
+                (i, editor.rows[i].clone(), editor.tops[i], context, selected, marks)
             })
             .collect();
-        let caret = (focused && !editor.reading && editor.caret_on && (editor.selected.is_empty() || field))
+        // With Vim keys, the cursor covers a character outside of insert mode.
+        let block = editor.vim_block().filter(|_| focused).map(|range| {
+            let (from, to) = (editor.caret_bounds(range.start), editor.caret_bounds(range.end));
+            let width = if to.top() == from.top() && to.left() > from.left() { to.left() - from.left() } else { px(8.) };
+            let place = Bounds::new(from.origin + point(px(0.), from.size.height * 0.1), size(width, from.size.height * 0.8));
+            (editor.line_of(range.start), place + editor.bounds.origin)
+        });
+        let caret = (focused && block.is_none() && !editor.reading && editor.caret_on && (editor.selected.is_empty() || field))
             .then(|| editor.caret_bounds(editor.head()) + editor.bounds.origin);
         let marked = editor.marked.clone().map(|r| (editor.caret_bounds(r.start), editor.caret_bounds(r.end)));
         let origin = bounds.origin - point(prepared.shift, px(0.));
@@ -2197,7 +2308,7 @@ impl Element for Surface {
         // Fields clip their own overflow; documents rely on the scroll container.
         let mask = field.then(|| ContentMask { bounds });
         window.with_content_mask(mask, |window| {
-            for (index, row, top, context, selected) in &rows {
+            for (index, row, top, context, selected, marks) in &rows {
                 let row_bounds = Bounds::new(origin + point(px(0.), *top), size(bounds.size.width, row.height));
                 if let Some(context) = context {
                     paint_backdrop(row, *index, context, row_bounds, &theme, window, cx);
@@ -2222,6 +2333,13 @@ impl Element for Surface {
                         window.paint_quad(fill(rect, color).corner_radii(px(5.)));
                     }
                 }
+                for (mark, now) in marks {
+                    let shown = row.line.to_shown(mark.start)..row.line.to_shown(mark.end);
+                    for rect in row.rects(shown) {
+                        let color = if *now { theme.accent.opacity(0.5) } else { theme.highlight };
+                        window.paint_quad(fill(rect + text_origin, color).corner_radii(px(3.)));
+                    }
+                }
                 if let Some((range, past_end)) = selected {
                     let shown = row.line.to_shown(range.start)..row.line.to_shown(range.end);
                     for rect in row.rects(shown) {
@@ -2232,6 +2350,9 @@ impl Element for Surface {
                         let tail = Bounds::new(text_origin + end, size(px(6.), row.line_height));
                         window.paint_quad(fill(tail, theme.selection));
                     }
+                }
+                if let Some((_, block)) = block.filter(|(line, _)| line == index) {
+                    window.paint_quad(fill(block, theme.accent.opacity(0.6)).corner_radii(px(2.)));
                 }
                 for visual in &row.visuals {
                     let at = text_origin + point(visual.x, visual.top + visual.shift);

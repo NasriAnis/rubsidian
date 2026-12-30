@@ -14,12 +14,12 @@ macro_rules! icons {
 icons!(
     "arrow-left", "arrow-right", "circle", "diamond", "eraser", "hand", "maximize", "mouse-pointer", "move-right", "redo", "shapes", "slash", "sticky-note", "type", "undo",
     "between-horizontal-start", "between-vertical-start", "book-open", "calendar-days", "check", "chevron-down",
-    "chevron-right", "chevrons-down-up", "circle-check", "circle-question-mark", "clipboard",
+    "chevron-right", "chevron-up", "chevrons-down-up", "circle-check", "circle-question-mark", "clipboard",
     "code", "columns-2", "copy", "download",
     "ellipsis-vertical", "file", "file-plus", "files", "flame", "folder", "folder-input",
     "folder-open", "folder-plus", "image", "info", "lightbulb", "link", "list", "minus", "moon",
     "panel-left", "panel-right", "pen-line", "pencil", "plus", "quote", "scissors", "search", "settings", "square",
-    "square-pen", "sun", "table", "terminal", "trash", "triangle-alert", "x",
+    "square-pen", "sun", "table", "tag", "terminal", "trash", "triangle-alert", "x",
 );
 
 /// The app's icon, 512 pixels wide.

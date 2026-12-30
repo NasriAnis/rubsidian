@@ -73,6 +73,8 @@ settings.
 - Live preview: Markdown shows only where the caret is. Reading view with Ctrl+E
 - `[[links]]` with completion, tags, tasks, callouts, code, tables, images, properties
 - Tables edited in place: Tab and Enter move between cells and add rows, right-click adds or deletes rows and columns
+- Insert anything from the command palette (Ctrl+P): headings, lists, code blocks, callouts, formulas, links, pictures and
+  more. Type "insert" to see them all
 - Images from `![[wikilinks]]` and `![Markdown](links.png)`; Ctrl+V pastes them, saved where the vault's Obsidian settings say, or in `Attachments`
 - Pictures open in tabs from the file tree, Ctrl+O, or a note (click when reading, Ctrl+click when editing); renaming one updates the notes that show it
 - PDF files open in tabs too: scroll, zoom with Ctrl+wheel or Ctrl+Plus and Minus, select and copy text. `[[paper.pdf#page=3]]` opens a page
@@ -82,7 +84,13 @@ settings.
   dragged from side to side, and F6 switches between them
 - Opens every vault the way you left it: tabs, split, scroll position, PDF page and zoom. Ctrl+Shift+O switches
   between vaults
-- Settings with Ctrl+, for the theme, default view, text size, daily notes, drawings and how images are saved
+- Find and replace in a note with Ctrl+F and Ctrl+H
+- Search all notes by name, by text or by both; Tab switches
+- Tags of your own, such as `todo`, `reading` or `project/garden`: give them to a note with Ctrl+Shift+T, or type `#todo`
+  in its text. The left sidebar lists all tags with their counts and shows the notes with one, or with several together, and searches in them
+- Settings with Ctrl+, for the theme, default view, text size, daily notes, where new notes go (for each vault), drawings and how images are saved
+- Vim keys, if you want them: in notes, and to get around the whole window without a mouse
+- Every shortcut and Vim key can be changed in the settings
 - LaTeX math: `$inline$`, `$$block$$` (one line or several), also in tables and headings
 - Backlinks, outline, search, quick open, command palette, daily note, light and dark
 
@@ -93,11 +101,36 @@ If a note changes on disk while you edit it, the other version is kept as `<name
 | --- | --- |
 | Ctrl+O / Ctrl+P | Open a note / run a command |
 | Ctrl+N / Ctrl+T / Ctrl+W | New note / new tab / close tab |
+| Ctrl+F / Ctrl+H | Find / replace in the note |
 | Ctrl+Shift+F | Search all notes |
+| Ctrl+Shift+T | Tag the note |
 | Ctrl+E | Edit or read |
 | Ctrl+B / Ctrl+I / Ctrl+L | Bold / italic / toggle task |
 | Alt+Left / Alt+Right | Back / forward |
 | F2 | Rename |
+
+These are the usual ones. Change them in the settings, under Shortcuts. If a key is already used for something else, Rubsidian asks first.
+
+### Vim keys
+
+Switch them on in the settings, or run "Switch Vim keys on or off" with Ctrl+P. Notes then have normal, insert and visual
+mode, with counts, operators, text objects, registers, search and `.` to repeat. The same keys work in the sidebars, PDF files and settings.
+
+| Keys | |
+| --- | --- |
+| Space f / Space / / Space p | Open a note / search all notes / run a command |
+| Space s / Space S | Find / replace in the note |
+| Space T / Space # | Tag the note / go to the tags, where v adds a tag to the filter |
+| Space e / Space b / Space l | Go to the files / links to this note / outline |
+| Ctrl+W h / Ctrl+W l | Go left / right, also into the sidebars |
+| Ctrl+W v / Ctrl+W c | Open to the side / close the tab |
+| g t / g T | Next / previous tab |
+| g d / Ctrl+O | Open the link under the cursor / go back |
+| a, r, d d, s in the file list | New note, rename, delete, open to the side |
+| `:w` `:q` `:e name` `:12` | Save, close, open a note, go to a line |
+
+Outside insert mode these replace shortcuts with the same keys, such as Ctrl+W and Ctrl+O. Block selection, macros, marks
+and `:s` are not there.
 
 ## Build it yourself
 
@@ -113,7 +146,7 @@ building on Ubuntu are listed under `LINUX_PACKAGES` in [build.yml](.github/work
 ## Code
 
 `vault.rs` files and links, `markdown.rs` line parser, `math.rs` formulas, `pdf.rs` PDF files, `drawing.rs` and `board.rs` drawings, `editor.rs` text editing and painting,
-`workspace.rs` the window, `update.rs` new versions. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
+`insert.rs` inserts, `find.rs` find and replace, `tags.rs` tags, `vim.rs` Vim keys, `keys.rs` all shortcuts, `workspace.rs` the window, `update.rs` new versions. `cargo test` drives the real UI headlessly; `SHOTS=<dir> cargo test`
 also saves screenshots. The tour above is filmed the same way, see `assets/demo/make.py`.
 
 ## License

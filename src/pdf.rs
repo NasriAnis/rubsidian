@@ -217,6 +217,8 @@ pub enum Op {
     SelectAll,
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
     Top,
@@ -483,6 +485,8 @@ impl PdfView {
             Op::SelectAll => {}
             Op::Up => self.scroll_to(by(px(60.))),
             Op::Down => self.scroll_to(by(px(-60.))),
+            Op::Left => self.scroll_to(point(offset.x + px(60.), offset.y)),
+            Op::Right => self.scroll_to(point(offset.x - px(60.), offset.y)),
             Op::PageUp => self.scroll_to(by(self.view.height * 0.9)),
             Op::PageDown => self.scroll_to(by(self.view.height * -0.9)),
             Op::Top => self.scroll_to(point(offset.x, px(0.))),

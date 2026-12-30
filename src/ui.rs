@@ -89,6 +89,11 @@ pub fn scrollbar(handle: ScrollHandle, grab: Grab) -> impl IntoElement {
 
 /// A key binding where `secondary` means Ctrl, or Cmd on macOS.
 pub fn bind(keys: &str, action: impl Action, context: &str, cx: &App) -> KeyBinding {
+    try_bind(keys, action, context, cx).expect("valid key binding")
+}
+
+/// The same for keys from the settings file, which may not make sense.
+pub fn try_bind(keys: &str, action: impl Action, context: &str, cx: &App) -> Option<KeyBinding> {
     let context = KeyBindingContextPredicate::parse(context).expect("valid key context");
-    KeyBinding::load(keys, Box::new(action), Some(context.into()), false, None, cx).expect("valid key binding")
+    KeyBinding::load(keys, Box::new(action), Some(context.into()), false, None, cx).ok()
 }

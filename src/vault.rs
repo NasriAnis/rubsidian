@@ -1,5 +1,6 @@
 //! The vault: a plain folder of Markdown files. All paths here are relative to its root.
-use crate::markdown;
+use crate::settings::SearchIn;
+use crate::{markdown, tags};
 use anyhow::{Context as _, Result, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -13,6 +14,21 @@ use std::time::SystemTime;
 pub struct Note {
     pub modified: Option<SystemTime>,
     pub text: Arc<str>,
+    pub tags: Arc<[String]>,
+}
+
+impl Note {
+    pub fn new(modified: Option<SystemTime>, text: Arc<str>) -> Note {
+        Note { modified, tags: tags::tags(&text).into(), text }
+    }
+}
+
+/// A tag of the vault.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Tag {
+    pub name: String,
+    /// How many notes have it, or one below it.
+    pub count: usize,
 }
 
 /// A snapshot of the folder. Cheap to rescan: unchanged files keep their cached text.
@@ -157,7 +173,7 @@ impl Vault {
                         Some(note) => note.clone(),
                         None => {
                             let bytes = fs::read(entry.path()).unwrap_or_default();
-                            Note { modified, text: String::from_utf8_lossy(&bytes).into() }
+                            Note::new(modified, String::from_utf8_lossy(&bytes).into())
                         }
                     };
                     vault.notes.insert(rel, note);
@@ -258,6 +274,16 @@ impl Vault {
         self.shared_setting("useMarkdownLinks").and_then(|v| v.as_bool()) != Some(true)
     }
 
+    /// The folder new notes belong in while the note `from` is open, if the vault says so.
+    pub fn new_note_folder(&self, from: &Path) -> Option<PathBuf> {
+        match self.shared_setting("newFileLocation")?.as_str()? {
+            "root" => Some(PathBuf::new()),
+            "current" => Some(from.parent()?.to_path_buf()),
+            "folder" => beside(Path::new(""), self.shared_setting("newFileFolderPath")?.as_str()?),
+            _ => None,
+        }
+    }
+
     /// The folder new attachments of the note `from` belong in, going by the vault.
     pub fn attachment_folder(&self, from: &Path) -> PathBuf {
         let setting = self.shared_setting("attachmentFolderPath");
@@ -288,6 +314,13 @@ impl Vault {
     pub fn link_text(&self, path: &Path) -> String {
         let name = stem(path);
         if self.resolve(&name).as_deref() == Some(path) { name } else { link_path(path) }
+    }
+
+    /// What to write in a wikilink to a file that is not a note: its name, if there is only one like it.
+    pub fn file_text(&self, path: &Path) -> String {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let only = self.resolve_file(Path::new(""), &name).is_some_and(|found| found == self.root.join(path));
+        if only { name } else { path.to_string_lossy().replace('\\', "/") }
     }
 
     pub fn backlinks(&self, target: &Path) -> Vec<Mention> {
@@ -340,24 +373,58 @@ impl Vault {
         found
     }
 
+    /// All tags. Those below another, like `project/garden`, come after it, and count for it too.
+    pub fn tags(&self) -> Vec<Tag> {
+        let mut found: BTreeMap<String, Tag> = BTreeMap::new();
+        for note in self.notes.values() {
+            let mut seen = Vec::new();
+            for tag in note.tags.iter() {
+                let ends = tag.match_indices('/').map(|(at, _)| at).chain([tag.len()]);
+                for name in ends.map(|end| &tag[..end]) {
+                    // Sorts what is below a tag right after it.
+                    let key = name.to_lowercase().replace('/', "\0");
+                    if !seen.contains(&key) {
+                        found.entry(key.clone()).or_insert_with(|| Tag { name: name.into(), count: 0 }).count += 1;
+                        seen.push(key);
+                    }
+                }
+            }
+        }
+        found.into_values().collect()
+    }
+
+    /// The notes that have all of these tags, by name.
+    pub fn tagged(&self, chosen: &[String]) -> Vec<PathBuf> {
+        let has = |note: &Note| chosen.iter().all(|chosen| note.tags.iter().any(|tag| tags::belongs(tag, chosen)));
+        let mut found: Vec<_> = self.notes.iter().filter(|(_, note)| has(note)).map(|(path, _)| path.clone()).collect();
+        found.sort_by_cached_key(|path| stem(path).to_lowercase());
+        found
+    }
+
     /// Case-insensitive search in note names and contents.
     pub fn search(&self, query: &str, limit: usize) -> Vec<Mention> {
+        self.search_among(query, SearchIn::Both, limit, |_| true)
+    }
+
+    /// The same, in some of the notes only, or only in names or texts.
+    pub fn search_among(&self, query: &str, within: SearchIn, limit: usize, among: impl Fn(&Path) -> bool) -> Vec<Mention> {
         let query = query.trim().to_lowercase();
         let mut found = Vec::new();
         if query.is_empty() {
             return found;
         }
-        for (path, note) in &self.notes {
+        for (path, note) in self.notes.iter().filter(|(path, _)| among(path)) {
             let before = found.len();
             let mut line_start = 0;
-            for line in note.text.split_inclusive('\n') {
+            let text = if within == SearchIn::Names { "" } else { &*note.text };
+            for line in text.split_inclusive('\n') {
                 if let Some(range) = find_ignore_case(line, &query) {
                     let range = line_start + range.start..line_start + range.end;
                     found.push(mention(path, &note.text, range));
                 }
                 line_start += line.len();
             }
-            if found.len() == before && stem(path).to_lowercase().contains(&query) {
+            if within != SearchIn::Text && found.len() == before && stem(path).to_lowercase().contains(&query) {
                 found.push(Mention { path: path.clone(), offset: 0, snippet: String::new(), hit: 0..0 });
             }
             if found.len() >= limit {

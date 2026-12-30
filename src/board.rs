@@ -323,6 +323,10 @@ impl Board {
         self.view.zoom
     }
 
+    pub fn is_typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
     pub fn has_selection(&self) -> bool {
         !self.selected.is_empty()
     }

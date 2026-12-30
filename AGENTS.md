@@ -22,7 +22,7 @@ building it further. When something here stops being true, fix it in the same ch
 ## Commands
 
     cargo run --release -- sample-vault         # run on the sample notes; without a folder, reopens the last vault
-    cargo test                                  # everything: 31 unit tests and 42 UI tests
+    cargo test                                  # everything: 41 unit tests and 63 UI tests
     cargo test --lib                            # unit tests only, what GitHub runs
     mkdir -p /tmp/s && SHOTS=/tmp/s cargo test  # also saves screenshots: look at them after UI changes
     NOTES=<dir> SHOTS=<dir> cargo test --test ui renders_given_notes   # screenshots of your own notes
@@ -41,9 +41,14 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
 | File | What it holds |
 | --- | --- |
 | `src/main.rs` | Start: settings file, folder argument, window options |
-| `src/workspace.rs` | The window: tabs, sidebars, tree, pickers, menus, settings window, saving. `Cmd` is every command, `KEYS` the shortcuts, `run` carries commands out |
+| `src/workspace.rs` | The window: tabs, sidebars, tree, pickers, menus, settings window, saving. `Cmd` is every command, `run` carries them out |
+| `src/keys.rs` | Every command and Vim key with its usual keys, and those chosen in the settings. The palette and the settings window are made from it |
 | `src/editor.rs` | Text editor entity: editing (`Op`), undo, mouse, clipboard, layout and painting |
 | `src/table.rs` | More `impl Editor`: everything about editing inside tables |
+| `src/vim.rs` | More `impl Editor`: Vim keys in notes |
+| `src/insert.rs` | More `impl Editor`: the "Insert …" commands |
+| `src/find.rs` | More `impl Editor`: finding and replacing in a note |
+| `src/tags.rs` | Tags: reading them from a note, and changing those in its properties. No UI |
 | `src/markdown.rs` | Line parser: source line to displayed text, styles, links, images, formulas |
 | `src/math.rs` | LaTeX formulas through RaTeX, painted as SVG |
 | `src/pdf.rs` | PDF files: the thread PDFium runs on, and `PdfView`, the column of pages |
@@ -75,7 +80,8 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
   Creating, renaming and pasting never overwrite (`free_path`).
 - Renaming or moving a note rewrites the `[[wikilinks]]` to it (`relink`); for a picture or other file, `relink_files`
   rewrites wikilinks and Markdown links.
-- From `.obsidian/app.json` we read, and never write, `useMarkdownLinks` and `attachmentFolderPath`.
+- From `.obsidian/app.json` we read, and never write, `useMarkdownLinks`, `attachmentFolderPath`, `newFileLocation` and
+  `newFileFolderPath`.
 
 ### Editor
 
@@ -91,6 +97,39 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
 - Typed, pasted and deleted text goes through `Editor::input`, which protects tables. `replace` is the raw edit
   with undo; use it only where the range cannot reach into a table's structure.
 
+### Inserting
+
+- Everything the parser shows has an "Insert …" command in the palette, made from an `Insert`. A new one needs a case in
+  `insert_markdown` and `can_insert`, an entry in `COMMANDS`, and maybe `other_words`, which the palette also searches.
+- Marks at the start of lines (headings, lists, quotes) go on all selected lines, and off again where all have them. Blocks
+  get empty lines around them and never split a quote. In tables only what fits in a cell is possible, in code nothing.
+
+### Finding and replacing
+
+- The bar (`FindBar`, `render_find`) lies over the note, so opening it moves nothing. It belongs to one tab and goes along
+  to the note in use (`move_find`). `Editor.finding` has the places; `reparse` looks again after every change.
+- The place shown has its Markdown revealed although the bar has the focus, as what was found may be hidden. Capitals
+  count only when typed (`vim::matches`, shared with `/`).
+- In tables only what is within one cell can be replaced (`can_replace`), through `input`. The rest is left and counted.
+  Replacing all is one undo step.
+
+### Searching notes
+
+The search of all notes and that of the notes with a tag each look at names, text or both (`Settings.search_in`, `SEARCH_IN`),
+chosen below the field or with Tab. Only notes are found, not pictures, PDFs or drawings.
+
+### Tags
+
+- A note has the tags in its text (`#todo`, not in code or formulas) and those under `tags:` in its properties. `Note.tags`
+  is made when a note is read or saved, so make a `Note` with `Note::new`. Capitals do not matter; `a/b` also counts for `a`.
+- "Tag this note" and the sidebar change only the properties (`tags::change`), never the text. Lists written in a way we
+  do not fully understand are left alone, with a message. An open note is changed through its editor
+  (`change_elsewhere`), so it can be undone and nothing scrolls.
+- The notes of the chosen tags can be searched (`tag_search`, `tag_hits`), with the same results as the search of all notes.
+  In `Pane::Tags`, lines count on from the tags into those notes or hits.
+- The line between the tags and their notes can be dragged (`Settings.tag_notes`, a share of the height).
+- There is no list of tags apart from the notes: a tag is there as long as a note has it.
+
 ### Tables
 
 - The grid always stays visible, also while editing. The caret rests only in cells, never on pipes or the
@@ -99,6 +138,20 @@ Refilm the README tour: `mkdir /tmp/demo && DEMO=/tmp/demo cargo test --test ui 
   text; those running through a whole table remove it. Typed `|` is escaped, newlines become spaces.
 - Cells wrap, and `measure_table` / `share_width` share the page width between the columns.
 - `random_editing_never_breaks_a_table` does random edits. Keep it passing when you touch this.
+
+### Keys and Vim keys
+
+- `keys.rs` has two lists: `COMMANDS` (palette, shortcut and Vim keys) and `VIM_KEYS` (what only makes sense with Vim keys).
+  The settings store only what differs from them, in `Settings.keys` and `Settings.vim_keys`, by `id`: **never change an id**.
+- A key can belong to one row only, also as the start of a longer one (`g` and `g g`); `Row::assign` takes it from the
+  other. The settings window always asks first (`choose_keys`), also when going back to the usual keys. The group "In the file list" is apart and comes first there. Keys that do not parse are skipped.
+- Vim keys are off by default. `Workspace::key` sees every key before the shortcuts do (`intercept_keystrokes`), finds its
+  meaning in the `Keymap` and gives it to the note (`Editor::vim_act`), a sidebar, a PDF or a panel. In a note outside
+  insert mode, letters without a meaning are swallowed; `vim_typing` also stops text from input methods.
+- Outside insert mode Vim keys win from shortcuts: Ctrl+W, O, I, B, E, F, D and U mean what they do in Vim. In insert mode
+  only Ctrl+W differs: it deletes a word. Drawings keep their own keys; there only `:` and those with Ctrl work.
+- Up and down go by lines on screen, operators by lines of the text. One command is one undo step (`Change.group`).
+- Registers and the last search are shared by all notes (`Shared`). Changes to tables go through `input`, or take whole rows.
 
 ### Sidebars
 
@@ -184,9 +237,14 @@ To add one:
 2. Add an entry to `OPTIONS`: section, title, help, control (`Switch`, `Choice`, `Number`, `Folder`), and when it is shown.
 3. Use it. If open notes must react at once, do that in `apply_settings`.
 
+A setting that each vault has for itself goes in `VaultSettings` instead (`Settings.here`), and its help says so. It is stored
+in the vault's `Session` file, and loaded even when sessions are not restored. Where new notes go is one (`note_folder`): it
+counts for new notes and those made from a link or the picker, not for daily notes, "New note here" or names with a folder.
+
 The window draws itself from `OPTIONS`. Changes arrive as `Cmd::Set(index, value)`.
 
-To add a command: a `Cmd` variant, its case in `run`, and if wanted an entry in the palette list and in `KEYS`.
+To add a command: a `Cmd` variant, its case in `run`, and if wanted an entry in `COMMANDS` in `keys.rs`, which puts it in the
+palette and in the settings. A new Vim key is an `Act`, its case in `vim_act`, and an entry in `VIM_KEYS`.
 
 ### Updates
 
@@ -224,9 +282,9 @@ To add a command: a `Cmd` variant, its case in `run`, and if wanted an entry in 
 
 ## Tests
 
-`Ui` in `tests/ui.rs` opens the real `Workspace` on a temporary copy of `sample-vault`:
+`Ui` in `tests/ui.rs` opens the real `Workspace` on a temporary copy of the notes of `sample-vault` listed in `SAMPLE`:
 `ui.run(Cmd::…)`, `ui.keys("ctrl-o down enter")`, `ui.type_text("…")`, `ui.click(x, y, button)`,
-`ui.wait(ms)` to pass time (600 for saving, 2100 for a scan), `ui.read("Note.md")`, `ui.shot("name")`.
+`ui.press("ciwnew<esc>")` for Vim keys, `ui.wait(ms)` to pass time (600 for saving, 2100 for a scan), `ui.read("Note.md")`, `ui.shot("name")`.
 Add a test for each behavior you add or fix. Never test on someone's real vault.
 
 ## Releases
@@ -274,6 +332,7 @@ very large notes, memory with notes open.
 - Drawings: frames show as a dashed box and are kept. SVG pictures cannot be pasted, and pictures cannot be dropped in. No export, making groups, or search in them. The
   `.excalidraw.md` files of the Obsidian plugin open as notes. Not tried with a real tablet, nor on excalidraw.com.
 - `\color` in formulas is ignored.
+- Vim keys: no block selection, macros, marks, `:s` or sentences. Links cannot be opened by key in the reading view.
 - No plugins, sync, canvas, graph or mobile version.
 - Developed on Linux only. The macOS and Windows builds compile on GitHub, but nobody has reported running
   them. Real Ctrl+V from other programs is only covered by simulated clipboard tests.

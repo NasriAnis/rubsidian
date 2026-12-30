@@ -303,13 +303,25 @@ pub fn headings(text: &str) -> Vec<(usize, usize, String)> {
         .collect()
 }
 
-fn heading(line: &str) -> Option<usize> {
+/// The tags in a line of text, without their `#`.
+pub(crate) fn line_tags(line: &str) -> Vec<String> {
+    let mut b = Builder::new(line, None);
+    b.raw_math = true;
+    b.inline(0..line.len(), 0, &|_| true);
+    let tags = b.links.into_iter().filter_map(|link| match link.target {
+        Target::Tag(tag) => Some(tag.trim_start_matches('#').to_string()),
+        _ => None,
+    });
+    tags.collect()
+}
+
+pub(crate) fn heading(line: &str) -> Option<usize> {
     let level = line.bytes().take_while(|b| *b == b'#').count();
     ((1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ')).then_some(level)
 }
 
 /// Length of a list marker (with its trailing space) at the start of `s`.
-fn list_marker(s: &str) -> Option<(Marker, usize)> {
+pub(crate) fn list_marker(s: &str) -> Option<(Marker, usize)> {
     let b = s.as_bytes();
     if matches!(b.first(), Some(b'-' | b'*' | b'+')) && b.get(1) == Some(&b' ') {
         if b.get(2) == Some(&b'[') && b.get(4) == Some(&b']') && b.get(5) == Some(&b' ') {

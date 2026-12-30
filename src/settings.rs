@@ -4,6 +4,7 @@
 //! draws itself from that list and stores every change right away.
 use crate::vault;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,41 @@ pub enum OpenIn {
     Same,
     Editing,
     Reading,
+}
+
+/// Where new notes are saved.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum NotePlace {
+    /// What the vault's Obsidian settings say.
+    Vault,
+    Top,
+    /// The folder of the note that is open.
+    BesideNote,
+    /// `note_folder`.
+    Folder,
+}
+
+/// Settings that each vault has for itself. They are stored with its `Session`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct VaultSettings {
+    pub note_place: NotePlace,
+    pub note_folder: String,
+}
+
+impl Default for VaultSettings {
+    fn default() -> Self {
+        VaultSettings { note_place: NotePlace::Vault, note_folder: String::new() }
+    }
+}
+
+/// What searching looks at.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum SearchIn {
+    #[default]
+    Both,
+    Names,
+    Text,
 }
 
 /// Where pasted images are saved.
@@ -122,6 +158,7 @@ pub struct Session {
     pub left: Option<LeftPane>,
     pub right: Option<RightPane>,
     pub expanded: Vec<PathBuf>,
+    pub settings: VaultSettings,
 }
 
 impl Default for Session {
@@ -136,6 +173,7 @@ impl Default for Session {
             left: Some(LeftPane::Files),
             right: Some(RightPane::Backlinks),
             expanded: vec![],
+            settings: VaultSettings::default(),
         }
     }
 }
@@ -144,6 +182,7 @@ impl Default for Session {
 pub enum LeftPane {
     Files,
     Search,
+    Tags,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -160,6 +199,10 @@ pub struct Settings {
     /// Widths of the sidebars.
     pub left: f32,
     pub right: f32,
+    /// How much of the height the notes of the chosen tags take.
+    pub tag_notes: f32,
+    /// For the search of all notes, and that of the notes with a tag.
+    pub search_in: [SearchIn; 2],
     /// Width and height of the window, and whether it filled the screen.
     pub window: Option<(f32, f32, bool)>,
 
@@ -189,12 +232,22 @@ pub struct Settings {
     pub grid: bool,
     /// Whether to look for new versions.
     pub updates: bool,
+    pub vim: bool,
+    /// Two letters that leave insert mode, or nothing.
+    pub vim_escape: String,
+    pub vim_clipboard: bool,
+    /// Shortcuts and Vim keys that are not the usual ones, by the names in `keys.rs`.
+    pub keys: BTreeMap<String, Vec<String>>,
+    pub vim_keys: BTreeMap<String, Vec<String>>,
 
     /// When that was last done, in milliseconds since 1970.
     pub update_checked: u64,
     /// The version that was turned down, and until when not to ask about it again.
     pub update_later: Option<(String, u64)>,
 
+    /// Those of the open vault.
+    #[serde(skip)]
+    pub here: VaultSettings,
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
@@ -205,6 +258,8 @@ impl Default for Settings {
             vault: None,
             left: 270.,
             right: 270.,
+            tag_notes: 0.45,
+            search_in: Default::default(),
             window: None,
             tabs: vec![],
             active: 0,
@@ -223,8 +278,14 @@ impl Default for Settings {
             backdrop: Backdrop::Dots,
             grid: false,
             updates: true,
+            vim: false,
+            vim_escape: String::new(),
+            vim_clipboard: true,
+            keys: BTreeMap::new(),
+            vim_keys: BTreeMap::new(),
             update_checked: 0,
             update_later: None,
+            here: VaultSettings::default(),
             file: None,
         }
     }
@@ -318,9 +379,15 @@ const OPEN_IN: [OpenIn; 3] = [OpenIn::Same, OpenIn::Editing, OpenIn::Reading];
 const BACKDROPS: [Backdrop; 3] = [Backdrop::Blank, Backdrop::Dots, Backdrop::Lines];
 const PLACES: [ImagePlace; 4] =
     [ImagePlace::Vault, ImagePlace::Folder, ImagePlace::BesideNote, ImagePlace::UnderNote];
+const NOTE_PLACES: [NotePlace; 4] = [NotePlace::Vault, NotePlace::Top, NotePlace::BesideNote, NotePlace::Folder];
 const NAMES: [ImageName; 2] = [ImageName::Date, ImageName::NoteAndDate];
 const FORMATS: [ImageFormat; 3] = [ImageFormat::AsCopied, ImageFormat::WebP, ImageFormat::Jpeg];
+const ESCAPES: [&str; 4] = ["", "jk", "jj", "kj"];
 const LINKS: [Option<bool>; 3] = [None, Some(false), Some(true)];
+
+/// The sections that also list keys, see `keys.rs`.
+pub const SHORTCUTS: &str = "Shortcuts";
+pub const VIM: &str = "Vim keys";
 
 /// Everything in the settings window, in order. Sections group what follows each other.
 pub const OPTIONS: &[Setting] = &[
@@ -369,6 +436,24 @@ pub const OPTIONS: &[Setting] = &[
         help: "Keeps lines easy to read in a wide window. Off, text uses the whole width.",
         control: Control::Switch(|s| s.narrow, |s, v| s.narrow = v),
         shown: ALWAYS,
+    },
+    Setting {
+        section: "Notes",
+        title: "Save new notes in",
+        help: "Only for this vault.",
+        control: Control::Choice(
+            &["The vault's Obsidian setting", "Top of the vault", "The open note's folder", "One folder in the vault"],
+            |s| index(&NOTE_PLACES, s.here.note_place),
+            |s, v| s.here.note_place = NOTE_PLACES[v],
+        ),
+        shown: |s| s.vault.is_some(),
+    },
+    Setting {
+        section: "Notes",
+        title: "Folder for new notes",
+        help: "Only for this vault. Created when needed.",
+        control: Control::Folder("Top of the vault", |s| s.here.note_folder.clone(), |s, v| s.here.note_folder = v),
+        shown: |s| s.vault.is_some() && s.here.note_place == NotePlace::Folder,
     },
     Setting {
         section: "Notes",
@@ -459,6 +544,31 @@ pub const OPTIONS: &[Setting] = &[
             |s, v| s.image_wikilinks = LINKS[v],
         ),
         shown: ALWAYS,
+    },
+    Setting {
+        section: VIM,
+        title: "Use Vim keys",
+        help: "In notes, and to get around the whole window.",
+        control: Control::Switch(|s| s.vim, |s, v| s.vim = v),
+        shown: ALWAYS,
+    },
+    Setting {
+        section: VIM,
+        title: "Leave insert mode with",
+        help: "Two letters typed quickly do the same as Escape.",
+        control: Control::Choice(
+            &["Escape", "Escape or jk", "Escape or jj", "Escape or kj"],
+            |s| index(&ESCAPES, s.vim_escape.as_str()),
+            |s, v| s.vim_escape = ESCAPES[v].into(),
+        ),
+        shown: |s| s.vim,
+    },
+    Setting {
+        section: VIM,
+        title: "Share the clipboard",
+        help: "Yanked and deleted text can be pasted in other programs, and the other way around.",
+        control: Control::Switch(|s| s.vim_clipboard, |s, v| s.vim_clipboard = v),
+        shown: |s| s.vim,
     },
 ];
 

@@ -1,6 +1,7 @@
 //! Drives the real workspace headlessly. Set `SHOTS=<dir>` to also save screenshots.
 use gpui::*;
 use std::prelude::v1::test; // gpui exports a `test` macro of its own
+use rubsidian::insert::Insert;
 use rubsidian::assets::Assets;
 use rubsidian::board::{self, Look, Tool};
 use rubsidian::editor::{Op, TableOp};
@@ -21,13 +22,24 @@ struct Ui {
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().flatten() {
-        // Not what trying out the app left there, only the folders and notes of the sample.
+        // Only folders and notes.
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || !entry.path().is_dir() && !name.ends_with(".md") {
             continue;
         }
         let target = to.join(entry.file_name());
         if entry.path().is_dir() { copy(&entry.path(), &target) } else { fs::copy(entry.path(), target).map(|_| ()).unwrap() }
+    }
+}
+
+/// The notes of the sample, and not what trying out the app left beside them.
+const SAMPLE: [&str; 3] = ["Welcome.md", "Ideas/Garden plan.md", "Reference/Formatting.md"];
+
+fn copy_sample(to: &Path) {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault");
+    for name in SAMPLE {
+        fs::create_dir_all(to.join(name).parent().unwrap()).unwrap();
+        fs::copy(from.join(name), to.join(name)).unwrap();
     }
 }
 
@@ -39,7 +51,7 @@ impl Ui {
 
     fn sized(settings: Settings, with_vault: bool, width: f32) -> Ui {
         let dir = tempfile::tempdir().unwrap();
-        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault"), dir.path());
+        copy_sample(dir.path());
         Ui::start(settings, with_vault, width, dir)
     }
 
@@ -1439,7 +1451,7 @@ fn films_the_demo() {
     // The list of vaults shows where they are. SAFETY: nothing else reads it at this moment.
     unsafe { std::env::set_var("HOME", &home) };
     let (vault, garden) = (home.join("My vault"), home.join("Garden journal"));
-    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sample-vault"), &vault);
+    copy_sample(&vault);
     fs::write(vault.join("Orbits.pdf"), paper()).unwrap();
     fs::create_dir(&garden).unwrap();
     fs::write(garden.join("April.md"), "## This week\n\n- [x] Order seeds\n- [x] Mend the fence\n- [ ] Sow basil, see [[Beds]]\n- [ ] Water the tomatoes\n\n> [!tip] Frost\n> Cover the seedlings on cold nights.\n").unwrap();
@@ -2170,4 +2182,935 @@ fn drawings_hold_pictures() {
     ui.run(Cmd::OpenNote("Shown.md".into()));
     ui.wait(100);
     ui.shot("dark-pictures-note");
+}
+
+impl Ui {
+    fn vim() -> Ui {
+        // Without the clipboard, which tests running side by side may share.
+        Ui::sized(Settings { vim: true, vim_clipboard: false, ..Default::default() }, true, 1280.)
+    }
+
+    /// Presses keys as Vim writes them: `dw`, `<c-r>`, `<esc>`.
+    fn press(&mut self, keys: &str) {
+        let mut rest = keys;
+        while let Some(c) = rest.chars().next() {
+            let named = rest.strip_prefix('<').and_then(|r| r.split_once('>')).filter(|(name, _)| name.len() > 1);
+            let Some((name, after)) = named else {
+                self.type_text(&c.to_string());
+                rest = &rest[c.len_utf8()..];
+                continue;
+            };
+            let name = match name {
+                "esc" => "escape".to_string(),
+                "cr" => "enter".to_string(),
+                name => name.replace("c-", "ctrl-"),
+            };
+            self.keys(Box::leak(name.into_boxed_str()));
+            rest = after;
+        }
+    }
+
+    /// Tries keys on a text. The dot in `after` is where the cursor ends up. Returns what is wrong.
+    fn vim_case(&mut self, n: usize, before: &str, keys: &str, after: &str) -> Option<String> {
+        let name = format!("Case {n}");
+        fs::write(self.dir.path().join(format!("{name}.md")), before).unwrap();
+        self.wait(2100);
+        self.run(Cmd::OpenNote(format!("{name}.md").into()));
+        self.press("<esc>gg0");
+        self.press(keys);
+        self.press("<esc>i•<esc>");
+        self.wait(600);
+        let now = self.read(&format!("{name}.md"));
+        (now != after).then(|| format!("{keys} in {before:?}\n  gave {now:?}\n  not  {after:?}"))
+    }
+
+    fn vim_cases(cases: &[(&str, &str, &str)]) {
+        let mut ui = Ui::vim();
+        let cases = cases.iter().enumerate();
+        let wrong: Vec<_> = cases.filter_map(|(n, (before, keys, after))| ui.vim_case(n, before, keys, after)).collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    fn found(&mut self) -> (usize, usize) {
+        self.cx.update(|cx| self.workspace.read(cx).found(cx))
+    }
+
+    fn tagged(&mut self) -> Vec<String> {
+        self.cx.update(|cx| self.workspace.read(cx).tagged().iter().map(|path| path.to_string_lossy().into_owned()).collect())
+    }
+
+    fn results(&mut self) -> Vec<String> {
+        self.cx.update(|cx| self.workspace.read(cx).results().iter().map(|hit| hit.path.to_string_lossy().into_owned()).collect())
+    }
+
+    fn tag_hits(&mut self) -> Vec<String> {
+        self.cx.update(|cx| self.workspace.read(cx).tag_hits().iter().map(|hit| hit.path.to_string_lossy().into_owned()).collect())
+    }
+
+    fn setting<T>(&mut self, get: impl Fn(&Settings) -> T) -> T {
+        self.cx.update(|cx| get(self.workspace.read(cx).settings()))
+    }
+}
+
+#[test]
+fn vim_moves() {
+    Ui::vim_cases(&[
+        ("one two\nthree", "w", "one •two\nthree"),
+        ("one two\nthree", "2w", "one two\n•three"),
+        ("one two\nthree", "e", "on•e two\nthree"),
+        ("one two\nthree", "$", "one tw•o\nthree"),
+        ("one two\nthree", "$ll", "one tw•o\nthree"),
+        ("one two\nthree", "$j", "one two\nthre•e"),
+        ("one two\nthree", "Gb", "one •two\nthree"),
+        ("one two\nthree", "jjj", "one two\n•three"),
+        ("one two\nthree", "2G", "one two\n•three"),
+        ("one two\nthree", "ft", "one •two\nthree"),
+        ("one two\nthree", "tw", "one •two\nthree"),
+        ("a,b,c,d", "f,;", "a,b•,c,d"),
+        ("a,b,c,d", "2t,;", "a,b,•c,d"),
+        ("a,b,c,d", "$F,,", "a,b,c•,d"),
+        ("a\nb\n\nc\nd", "}", "a\nb\n•\nc\nd"),
+        ("a\nb\n\nc\nd", "G{", "a\nb\n•\nc\nd"),
+        ("f(a[1], b)", "%", "f(a[1], b•)"),
+        ("- [ ] task", "$^", "- [ ] •task"),
+        ("x foo\nfoo bar\nfoo", "/foo<cr>n", "x foo\n•foo bar\nfoo"),
+        ("x foo\nfoo bar\nfoo", "/foo<cr>nnn", "x •foo\nfoo bar\nfoo"),
+        ("x foo\nfoo bar\nfoo", "?bar<cr>", "x foo\nfoo •bar\nfoo"),
+        ("foo food\nfoo", "*", "foo food\n•foo"),
+        ("one\ntwo\nthree", ":3<cr>", "one\ntwo\n•three"),
+    ]);
+}
+
+#[test]
+fn vim_changes() {
+    Ui::vim_cases(&[
+        ("one two three", "dw", "•two three"),
+        ("one two three", "d2w", "•three"),
+        ("one two\nthree", "wdw", "one• \nthree"),
+        ("one two three", "wcwX<esc>", "one •X three"),
+        ("one two three", "wdiw", "one • three"),
+        ("one two three", "wdaw", "one •three"),
+        ("one two three", "wD", "one• "),
+        ("one\ntwo\nthree", "jdd", "one\n•three"),
+        ("one\ntwo\nthree", "Gdd", "one\n•two"),
+        ("one\ntwo\nthree", "dj", "•three"),
+        ("one\ntwo\nthree", "dG", "•"),
+        ("one\ntwo\nthree", "ddp", "two\n•one\nthree"),
+        ("one\ntwo", "yyP", "•one\none\ntwo"),
+        ("one\ntwo", "yy2p", "one\n•one\none\ntwo"),
+        ("one two", "ywP", "one• one two"),
+        ("abc", "xp", "b•ac"),
+        ("abc", "2x", "•c"),
+        ("abc", "rx", "•xbc"),
+        ("abc", "3~", "AB•C"),
+        ("one two", "gUiw", "•ONE two"),
+        ("ONE", "guu", "•one"),
+        ("one\n  two", "J", "one• two"),
+        ("a\nb", ">>", "    •a\nb"),
+        ("x (a b) y", "fadi(", "x (•) y"),
+        ("x `a b` y", "ci`c<esc>", "x `•c` y"),
+        ("one\n\ntwo\nmore\n\nend", "Gkkdap", "one\n\n•end"),
+        ("one two three", "wviwd", "one • three"),
+        ("one two three", "veU", "•ONE two three"),
+        ("one\ntwo\nthree", "Vjd", "•three"),
+        ("one\ntwo", "vjy$p", "one•one\nt\ntwo"),
+        ("one two", "viwywviwp", "one on•e"),
+        ("one two", "\"ayw\"_dw\"ap", "tone• wo"),
+        // Writing, with a number and again.
+        ("x", "3iab<esc>", "ababa•bx"),
+        ("a\nb", "Afoo<esc>j.", "afoo\nbfo•o"),
+        ("a b c d", "dw..", "•d"),
+        ("one one", "cwtwo<esc>w.", "two tw•o"),
+        ("- one", "otwo<esc>", "- one\n- tw•o"),
+        ("1. one", "Ozero<esc>", "1. zer•o\n1. one"),
+        ("a", "Ob<esc>jox<esc>k.", "b\na\n•x\nx"),
+        // A whole command is undone at once.
+        ("one two", "cwa b c<esc>u", "•one two"),
+        ("one two", "dwu<c-r>", "•two"),
+        ("one two three", "dwdwuu", "•one two three"),
+        ("a b", "ihello <c-w>x<esc>", "•xa b"),
+        // What makes no sense does nothing.
+        ("abc", "dfz", "•abc"),
+        ("abc", "zqQ", "•abc"),
+        ("", "xddjkwbJ~", "•"),
+    ]);
+}
+
+#[test]
+fn vim_keeps_tables_whole() {
+    let table = "top\n\n| a b | c |\n| --- | --- |\n| d | e |\n| f | g |\n\nend";
+    Ui::vim_cases(&[
+        (table, "/d<cr>w", &table.replace("| e |", "| •e |")),
+        (table, "/d<cr>l", &table.replace("| e |", "| •e |")),
+        (table, "/d<cr>dw", &table.replace("| d |", "|• |").replace("|• |", "| • |")),
+        (table, "/d<cr>dd", &table.replace("| d | e |\n", "").replace("| f |", "| •f |")),
+        (table, "/d<cr>yyp", &table.replace("| d | e |\n", "| d | e |\n| •d | e |\n")),
+        (table, "/d<cr>Dix|y<esc>", &table.replace("| d |", "| x\\|•y |")),
+        (table, "/top<cr>yy/d<cr>p", &table.replace("| g |\n", "| g |\n•top\n")),
+    ]);
+    // Whatever is pressed, pipes stay in their rows.
+    let keys: Vec<&str> = "h j k l w b e 0 $ gg G } { x X D C dd cc yy p P o O J ~ u <c-r> . v V d y c <esc> <esc> i a A I dw db diw cw r. f* ; <c-d> <c-u> >> << gUU * n ci* dap 2dd 3p U < q"
+        .split(' ')
+        .collect();
+    for seed in 1..=4u64 {
+        let mut ui = Ui::vim();
+        fs::write(ui.dir.path().join("T.md"), "ab\n\n| é | b c |\n|---|:-:|\n| $x$ | **d** |\n| | f\n\n- li\n\nz | w\n-|-\n1 | 2\nend").unwrap();
+        ui.wait(2100);
+        ui.run(note("T.md"));
+        let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15);
+        let mut log = String::new();
+        for step in 0..150 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let key = keys[(state % keys.len() as u64) as usize];
+            log += key;
+            log.push(' ');
+            ui.press(key);
+            if step % 6 == 5 {
+                let now = edited(&mut ui);
+                for (line, ctx) in now.split('\n').zip(&markdown::contexts(&now)) {
+                    match ctx.block {
+                        markdown::Block::Table { columns } => {
+                            assert!(markdown::slots(line).len() <= columns, "seed {seed} {log}\n{now}")
+                        }
+                        _ => assert!(markdown::slots(line).len() < 2, "seed {seed} {log}\n{now}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vim_gets_around_the_window() {
+    let mut ui = Ui::vim();
+    ui.run(note("Welcome.md"));
+    ui.shot("dark-vim-normal");
+    // Typing does nothing but move, and shortcuts work.
+    let before = ui.read("Welcome.md");
+    ui.press("jjjwwl<space>q");
+    ui.wait(600);
+    assert_eq!(ui.read("Welcome.md"), before);
+    ui.press("Vjj2");
+    ui.shot("dark-vim-visual");
+    ui.press("<esc><esc>/the");
+    ui.shot("dark-vim-search");
+    ui.press("<cr>i");
+    ui.shot("light-vim-insert");
+    ui.press("<esc><esc>");
+
+    // The file list: over the folders to a note, and back.
+    ui.press("<space>e");
+    ui.shot("dark-vim-files");
+    ui.press("gg");
+    ui.press("l");
+    assert_eq!(ui.open_now(), "Welcome.md");
+    ui.press("jl");
+    assert_eq!(ui.open_now(), "Ideas/Garden plan.md");
+    ui.press("<c-w>h");
+    ui.press("ggahello<cr>text<esc>");
+    ui.wait(600);
+    assert_eq!(ui.read("Ideas/hello.md"), "text");
+    ui.press("<c-w>hrbye<cr>");
+    assert!(ui.dir.path().join("Ideas/bye.md").exists() || ui.dir.path().join("Ideas/hellobye.md").exists());
+    ui.press("<space>edd");
+    assert!(ui.dir.path().join(".trash").exists());
+    ui.press("<esc>");
+
+    // Sides, tabs, going back.
+    ui.press(":e Welcome<cr>");
+    assert_eq!(ui.open_now(), "Welcome.md");
+    ui.press("<c-w>v");
+    assert!(ui.session().tabs.iter().any(|tab| tab.right));
+    ui.press(":e Formatting<cr>");
+    ui.press("<c-w>h");
+    assert_eq!(ui.open_now(), "Welcome.md");
+    ui.press("<c-w>l");
+    assert_eq!(ui.open_now(), "Reference/Formatting.md");
+    ui.press("<c-w>l");
+    ui.shot("dark-vim-links");
+    ui.press("<cr>");
+    assert_ne!(ui.open_now(), "Reference/Formatting.md");
+    ui.press("<c-o>");
+    assert_eq!(ui.open_now(), "Reference/Formatting.md");
+    ui.press(":q<cr>");
+    assert_eq!(ui.session().tabs.iter().filter(|tab| tab.right).count(), 0);
+    // The link under the cursor.
+    ui.press("gg/[[<cr>");
+    ui.press("gd");
+    assert_ne!(ui.open_now(), "Welcome.md");
+    // Outline, picker, search.
+    ui.press(":e Formatting<cr><space>ljjj<cr>");
+    ui.press("<space>f<c-j><c-k>welc<cr>");
+    assert_eq!(ui.open_now(), "Welcome.md");
+    ui.press("<space>/garden<down>jk<cr>");
+    assert_eq!(ui.open_now(), "Ideas/Garden plan.md");
+    // Reading: scrolls, and i goes on writing.
+    ui.press(":e Formatting<cr><space>r<c-d>jjG");
+    ui.shot("dark-vim-reading");
+    ui.press("ix<esc>");
+    ui.press("<space>q:nonsense<cr>");
+    ui.shot("dark-vim-toast");
+}
+
+#[test]
+fn vim_works_in_drawings_and_pdfs() {
+    let mut ui = Ui::vim();
+    let pages: Vec<_> = (1..=9).map(|n| format!("This is page {n}")).collect();
+    fs::write(ui.dir.path().join("Paper.pdf"), pdf(&pages)).unwrap();
+    ui.wait(2100);
+    ui.run(Cmd::NewDrawing("".into()));
+    assert_eq!(ui.open_now(), "Drawing.excalidraw");
+    ui.press("r");
+    ui.press(":e Welcome<cr>");
+    assert_eq!(ui.open_now(), "Welcome.md");
+    ui.press("<c-o><c-w>h");
+    ui.press("<esc>");
+    ui.press("<c-w>c");
+    if Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium").exists() {
+        ui.run(note("Paper.pdf"));
+        ui.drawn();
+        ui.press("5G");
+        ui.drawn();
+        assert_eq!(ui.page().0, 5);
+        ui.press("gg");
+        ui.drawn();
+        assert_eq!(ui.page().0, 1);
+        ui.press("jj<c-d>");
+        ui.press("<space>fwelcome<cr>");
+        assert_eq!(ui.open_now(), "Welcome.md");
+    }
+}
+
+#[test]
+fn insert_mode_ends_with_two_letters() {
+    let settings = Settings { vim: true, vim_clipboard: false, vim_escape: "jk".into(), ..Default::default() };
+    let mut ui = Ui::sized(settings, true, 1280.);
+    ui.run(Cmd::CreateNamed("T".into()));
+    // New notes are for writing.
+    ui.type_text("ajar jkx");
+    assert_eq!(edited(&mut ui), "ajar");
+}
+
+#[test]
+fn keys_are_chosen_in_the_settings() {
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::stored(config.path());
+    let row = |id: &str| rubsidian::keys::shortcuts().find(|row| row.id() == id).unwrap();
+    let vim = |id: &str| rubsidian::keys::vim_rows().find(|row| row.id() == id).unwrap();
+    ui.run(note("Welcome.md"));
+    ui.run(Cmd::Settings);
+    ui.keys("shift-tab shift-tab");
+    ui.shot("dark-settings-shortcuts");
+    // Bold gets the key of the palette, which then has none.
+    ui.run(Cmd::Record(row("bold")));
+    ui.shot("dark-settings-recording");
+    ui.keys("ctrl-c b");
+    ui.keys("ctrl-p");
+    // Only after a yes: other keys do nothing, and Escape leaves all as it was.
+    ui.shot("dark-settings-taken");
+    ui.keys("ctrl-p x space");
+    assert!(ui.setting(|s| s.keys.is_empty()));
+    ui.keys("escape");
+    assert!(ui.setting(|s| s.keys.is_empty()));
+    ui.run(Cmd::Record(row("bold")));
+    ui.keys("ctrl-p");
+    ui.run(Cmd::KeepKeys);
+    assert!(ui.setting(|s| s.keys.is_empty()));
+    // A key nobody has, or its own, needs no question.
+    ui.run(Cmd::Record(row("bold")));
+    ui.keys("ctrl-b");
+    assert!(ui.setting(|s| s.keys.is_empty()));
+    ui.run(Cmd::Record(row("bold")));
+    ui.keys("ctrl-alt-b");
+    assert_eq!(ui.setting(|s| s.keys["bold"].clone()), ["ctrl-alt-b"]);
+    // Low in the list, the question comes into view.
+    ui.run(Cmd::Record(row("task")));
+    ui.keys("ctrl-n");
+    ui.shot("dark-settings-taken-low");
+    ui.keys("escape");
+    ui.run(Cmd::Record(row("bold")));
+    ui.keys("ctrl-p enter");
+    // Going back to the usual key asks too, as Bold has it now.
+    ui.run(Cmd::ResetKeys(row("commands")));
+    assert_eq!(ui.setting(|s| s.keys["commands"].clone()), [""; 0]);
+    ui.keys("escape");
+    assert_eq!(ui.setting(|s| s.keys["bold"].clone()), ["ctrl-p"]);
+    assert_eq!(ui.setting(|s| s.keys["commands"].clone()), [""; 0]);
+    ui.run(Cmd::Record(row("open-note")));
+    ui.keys("backspace");
+    ui.keys("escape");
+    ui.run(Cmd::CreateNamed("T".into()));
+    ui.type_text("x");
+    ui.keys("ctrl-a ctrl-p ctrl-b ctrl-o");
+    assert_eq!(edited(&mut ui), "**x**");
+
+    // Vim keys, several in a row. Without them, letters are letters.
+    ui.run(Cmd::ToggleVim);
+    ui.run(Cmd::Settings);
+    ui.keys("shift-tab");
+    ui.shot("dark-settings-vim");
+    ui.keys("/");
+    ui.type_text("palette");
+    ui.shot("dark-settings-vim-none");
+    ui.keys("ctrl-a");
+    ui.type_text("command");
+    ui.shot("dark-settings-vim-found");
+    ui.keys("enter j");
+    ui.run(Cmd::Record(vim("commands")));
+    ui.keys("space space");
+    ui.wait(1000);
+    assert_eq!(ui.setting(|s| s.vim_keys["commands"].clone()), ["space space"]);
+    ui.keys("/ ctrl-a backspace escape");
+    ui.run(Cmd::Settings);
+    ui.keys("shift-tab");
+    ui.run(Cmd::Record(vim("down")));
+    ui.keys("n");
+    ui.wait(1000);
+    assert!(ui.setting(|s| !s.vim_keys.contains_key("found-next") && !s.vim_keys.contains_key("down")));
+    ui.shot("light-settings-vim-taken");
+    ui.keys("enter");
+    assert_eq!(ui.setting(|s| s.vim_keys["found-next"].clone()), [""; 0]);
+    ui.keys("escape");
+    let dir = ui.dir.path().to_path_buf();
+    fs::write(dir.join("T.md"), "a\nb").unwrap();
+    ui.wait(2100);
+
+    // All of it is there the next time.
+    let mut ui = ui.restart(config.path());
+    ui.run(note("T.md"));
+    ui.press("ggnx");
+    assert_eq!(edited(&mut ui), "a\n");
+    ui.press("<space><space>");
+    ui.type_text("daily");
+    ui.shot("dark-palette-vim");
+    ui.keys("escape");
+    ui.run(Cmd::Settings);
+    ui.run(Cmd::ResetKeys(vim("down")));
+    ui.keys("shift-tab shift-tab");
+    ui.run(Cmd::ResetAllKeys);
+    assert!(ui.setting(|s| s.keys.is_empty() && !s.vim_keys.contains_key("down")));
+    // The settings with the keyboard alone.
+    ui.keys("tab tab");
+    let light = ui.setting(|s| s.light);
+    ui.keys("j enter");
+    assert_ne!(ui.setting(|s| s.light), light);
+    ui.shot("light-settings-chosen");
+}
+
+/// The file list works with the arrows also without Vim keys.
+#[test]
+fn arrows_move_in_the_file_list() {
+    let mut ui = Ui::new(false, true);
+    ui.run(note("Welcome.md"));
+    ui.keys("ctrl-shift-e up up right down enter");
+    assert_ne!(ui.open_now(), "Welcome.md");
+    ui.type_text("X");
+    let now = ui.open_now();
+    ui.wait(600);
+    assert!(ui.read(&now).contains('X'));
+    // A key from a damaged settings file is left out.
+    let keys = [("bold".to_string(), vec!["ctrl-".to_string(), "what-ever-x".to_string()])].into();
+    Ui::sized(Settings { keys, ..Default::default() }, true, 1280.).keys("ctrl-n");
+}
+
+#[test]
+fn markdown_is_inserted_by_command() {
+    use Insert::*;
+    let table = "| a | b |\n| --- | --- |\n| c | d |";
+    // Text, keys to get to a place, what is inserted, and what is there after typing a dot.
+    let cases: &[(&str, &str, Insert, &str)] = &[
+        ("", "", Heading(1), "# •"),
+        ("text", "end", Heading(2), "## text•"),
+        ("## text", "end", Heading(2), "text•"),
+        ("### a\nb", "", Heading(1), "# •a\nb"),
+        ("a\n\nb", "ctrl-a", Numbers, "•"),
+        ("- a", "end", Tasks, "- [ ] a•"),
+        ("a\nb", "down", Bullets, "a\n- •b"),
+        ("a", "end", Quote, "> a•"),
+        ("> [!tip] a", "end", Heading(1), "> [!tip] a•"),
+        ("", "", CodeBlock, "```\n•\n```\n"),
+        ("a\nb", "end", CodeBlock, "a\n\n```\n•\n```\n\nb"),
+        ("a\n\nb", "down", CodeBlock, "a\n\n```\n•\n```\n\nb"),
+        ("a\n```\nb", "shift-end", CodeBlock, "```\na•\n```\n\n```\nb"),
+        ("a", "end", MathBlock, "a\n\n$$\n•\n$$\n"),
+        ("> a\n> b\nc", "", CodeBlock, "> a\n> b\n\n```\n•\n```\n\nc"),
+        ("a", "end", Callout("tip"), "a\n\n> [!tip]\n> •\n"),
+        ("a\nb", "ctrl-a", Callout("note"), "> [!note]\n> a\n> b•\n"),
+        ("a", "end", Divider, "a\n\n---\n•"),
+        ("a\n\nb", "", Divider, "a\n\n---\n•\nb"),
+        ("", "", Divider, "***\n•"),
+        ("a", "end", Properties, "---\ntags: •\n---\na"),
+        ("---\nx: 1\n---\na", "ctrl-end", Properties, "---\nx: 1•\n---\na"),
+        ("a", "end", Link, "a[[•]]"),
+        ("a", "end", WebLink, "a[•]()"),
+        ("a", "ctrl-a", WebLink, "[a](•)"),
+        ("https://a.b", "ctrl-a", WebLink, "[•](https://a.b)"),
+        ("a", "end", Picture, "a![[•]]"),
+        ("a", "end", Tag, "a #•"),
+        ("a", "ctrl-a", Wrap("=="), "==•=="),
+        ("a", "end", Wrap("$"), "a$•$"),
+        // Tables stay whole, and code is left alone.
+        (table, "", Heading(1), "| •a | b |\n| --- | --- |\n| c | d |"),
+        (table, "", Link, "| [[•]]a | b |\n| --- | --- |\n| c | d |"),
+        ("```\na\n```", "down end", CodeBlock, "```\na•\n```"),
+        ("```\na\n```", "down end", Link, "```\na•\n```"),
+    ];
+    let mut ui = Ui::new(false, true);
+    for (n, (before, ..)) in cases.iter().enumerate() {
+        fs::write(ui.dir.path().join(format!("I{n}.md")), before).unwrap();
+    }
+    ui.wait(2100);
+    let mut wrong = vec![];
+    for (n, (before, keys, what, after)) in cases.iter().enumerate() {
+        let name = format!("I{n}.md");
+        ui.run(note(&name));
+        ui.keys("ctrl-home");
+        ui.keys(keys);
+        ui.run(Cmd::Editor(Op::Insert(*what)));
+        ui.type_text("•");
+        ui.wait(600);
+        let now = ui.read(&name);
+        if now != *after {
+            wrong.push(format!("{what:?} in {before:?}\n  gave {now:?}\n  not  {after:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // One step to undo, and several lines at once.
+    let mut ui = open_text("a\n\n- [x] b\n# c");
+    ui.keys("ctrl-a");
+    ui.run(Cmd::Editor(Op::Insert(Numbers)));
+    assert_eq!(edited(&mut ui), "1. a\n\n2. b\n3. c");
+    ui.run(Cmd::Editor(Op::Insert(Numbers)));
+    assert_eq!(edited(&mut ui), "a\n\nb\nc");
+    ui.keys("ctrl-z ctrl-z");
+    assert_eq!(edited(&mut ui), "a\n\n- [x] b\n# c");
+}
+
+#[test]
+fn inserts_are_in_the_palette() {
+    let mut ui = open_text("");
+    image::RgbImage::new(40, 20).save(ui.dir.path().join("Roof.png")).unwrap();
+    ui.wait(2100);
+    ui.keys("ctrl-p");
+    ui.type_text("insert");
+    ui.shot("dark-palette-insert");
+    ui.keys("escape");
+    for (query, text) in [("header 2", "Two"), ("code block", "let x = 1;"), ("callout: warn", "Careful"), ("equation", "x^2"), ("todo", "Buy seeds")] {
+        ui.keys("ctrl-p");
+        ui.type_text(query);
+        ui.keys("enter");
+        ui.type_text(text);
+        ui.keys("ctrl-end");
+        if query == "header 2" {
+            ui.keys("enter enter");
+        }
+    }
+    ui.keys("enter enter");
+    ui.keys("ctrl-p");
+    ui.type_text("picture");
+    ui.keys("enter");
+    ui.type_text("ro");
+    ui.shot("dark-insert-picture");
+    ui.keys("enter");
+    ui.shot("dark-inserted");
+    let text = edited(&mut ui);
+    assert!(text.starts_with("## Two\n\n```\nlet x = 1;\n```\n"), "{text}");
+    assert!(text.contains("> [!warning]\n> Careful\n") && text.contains("- [ ] Buy seeds\n") && text.ends_with("![[Roof.png]]"), "{text}");
+    // Not where it makes no sense.
+    ui.run(Cmd::ToggleReading);
+    ui.run(Cmd::Editor(Op::Insert(Insert::CodeBlock)));
+    assert_eq!(edited(&mut ui), text);
+
+    // With Vim keys, what is written next goes inside.
+    let mut ui = Ui::vim();
+    fs::write(ui.dir.path().join("T.md"), "ab").unwrap();
+    ui.wait(2100);
+    ui.run(note("T.md"));
+    ui.press("$<space>pwikilink<cr>c<esc><space>pheader 1<cr>jx");
+    assert_eq!(edited(&mut ui), "# ab[[]]");
+}
+
+#[test]
+fn each_vault_says_where_new_notes_go() {
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::stored(config.path());
+    let first = fs::canonicalize(ui.dir.path()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let second = fs::canonicalize(other.path()).unwrap();
+    fs::create_dir(second.join(".obsidian")).unwrap();
+    fs::write(second.join(".obsidian/app.json"), r#"{"newFileLocation":"folder","newFileFolderPath":"Inbox"}"#).unwrap();
+    let place = option("Save new notes in");
+
+    // Nothing chosen: beside the open note, and at the top when it is given a name.
+    ui.run(note("Ideas/Garden plan.md"));
+    ui.run(Cmd::NewNote);
+    assert_eq!(ui.open_now(), "Ideas/Untitled.md");
+    ui.run(Cmd::CreateNamed("Zero".into()));
+    assert_eq!(ui.open_now(), "Zero.md");
+
+    ui.run(Cmd::Settings);
+    ui.keys("tab");
+    ui.run(Cmd::Set(place, 3));
+    ui.shot("dark-settings-new-notes");
+    // Below the choice, see the screenshot.
+    ui.click(900., 399., MouseButton::Left);
+    ui.type_text("Notes/New");
+    ui.shot("dark-settings-new-notes-folder");
+    assert_eq!(ui.setting(|s| s.here.note_folder.clone()), "Notes/New");
+    ui.keys("escape");
+    ui.run(Cmd::NewNote);
+    assert_eq!(ui.open_now(), "Notes/New/Untitled.md");
+    ui.run(Cmd::CreateNamed("One".into()));
+    assert_eq!(ui.open_now(), "Notes/New/One.md");
+    // Those that say where they go themselves, and daily ones, are left alone.
+    ui.run(Cmd::CreateNamed("Ideas/Two".into()));
+    assert_eq!(ui.open_now(), "Ideas/Two.md");
+    ui.run(Cmd::NewNoteIn("Reference".into()));
+    assert_eq!(ui.open_now(), "Reference/Untitled.md");
+    ui.run(Cmd::DailyNote);
+    assert!(!ui.open_now().contains('/'));
+    // A link to a note that is not there yet.
+    ui.run(Cmd::ToggleVim);
+    ui.run(note("Welcome.md"));
+    ui.press("<esc>/Something<cr>gd");
+    assert_eq!(ui.open_now(), "Notes/New/Something new.md");
+
+    // Another vault has its own, by default from Obsidian.
+    ui.run(Cmd::GoToVault(second.clone()));
+    assert_eq!(ui.setting(|s| s.here.note_folder.clone()), "");
+    ui.run(Cmd::NewNote);
+    assert_eq!(ui.open_now(), "Inbox/Untitled.md");
+    ui.run(Cmd::Set(place, 1));
+    ui.run(Cmd::NewNote);
+    assert_eq!(ui.open_now(), "Untitled.md");
+    ui.run(Cmd::CreateNamed("Deep/Er".into()));
+    ui.run(Cmd::Set(place, 2));
+    ui.run(Cmd::CreateNamed("Beside".into()));
+    assert_eq!(ui.open_now(), "Deep/Beside.md");
+
+    // Both are kept, also when vaults do not open where one left off.
+    ui.run(Cmd::Set(option("Go on where you left off"), 0));
+    ui.run(Cmd::GoToVault(first));
+    assert_eq!(ui.setting(|s| s.here.note_folder.clone()), "Notes/New");
+    let mut ui = ui.restart(config.path());
+    ui.run(Cmd::NewNote);
+    assert_eq!(ui.open_now(), "Notes/New/Untitled 1.md");
+    ui.run(Cmd::GoToVault(second));
+    assert_eq!(ui.setting(|s| s.here.note_place), rubsidian::settings::NotePlace::BesideNote);
+}
+
+#[test]
+fn find_and_replace_in_a_note() {
+    let text = "One fish, two FISH.\n\n| fish | b |\n| --- | --- |\n| a fish | fish |\n\nred fish\n";
+    let mut ui = open_text(text);
+    ui.keys("ctrl-f");
+    ui.type_text("fish");
+    assert_eq!(ui.found(), (1, 6));
+    ui.keys("enter enter");
+    assert_eq!(ui.found(), (3, 6));
+    ui.keys("shift-enter shift-enter shift-enter");
+    assert_eq!(ui.found(), (6, 6));
+    ui.shot("dark-find");
+    // Escape selects what was found, so typing goes on there.
+    ui.keys("escape");
+    ui.type_text("herring");
+    assert_eq!(edited(&mut ui), text.replace("red fish", "red herring"));
+    assert_eq!(ui.found(), (0, 0));
+
+    // One by one, and with a pipe, which must not end the cell.
+    ui.keys("ctrl-home ctrl-h");
+    ui.keys("ctrl-a");
+    ui.type_text("fish");
+    ui.keys("enter tab");
+    ui.type_text("a|b");
+    ui.shot("dark-replace");
+    ui.keys("enter enter");
+    let one = "One fish, two a|b.\n\n| a\\|b | b |\n| --- | --- |\n| a fish | fish |\n\nred herring\n";
+    assert_eq!(edited(&mut ui), one);
+    // All at once is one step to undo.
+    ui.keys("ctrl-enter");
+    let all = "One a|b, two a|b.\n\n| a\\|b | b |\n| --- | --- |\n| a a\\|b | a\\|b |\n\nred herring\n";
+    assert_eq!(edited(&mut ui), all);
+    ui.keys("escape ctrl-z");
+    assert_eq!(edited(&mut ui), one);
+    // Capitals count once there are some.
+    ui.keys("ctrl-f");
+    ui.type_text("One");
+    assert_eq!(ui.found(), (1, 1));
+    ui.keys("ctrl-a");
+    ui.type_text("ONE");
+    assert_eq!(ui.found(), (0, 0));
+    ui.shot("dark-find-nothing");
+    ui.keys("escape");
+    // Closing it from the note leaves the caret where it is.
+    ui.keys("ctrl-home ctrl-f");
+    ui.type_text("herring");
+    ui.click(800., 700., MouseButton::Left);
+    ui.type_text("!");
+    assert_eq!(ui.found(), (1, 1));
+    ui.keys("escape");
+    assert_eq!(ui.found(), (0, 0));
+    ui.type_text("?");
+    assert_eq!(edited(&mut ui), format!("{one}!?"));
+}
+
+#[test]
+fn replacing_keeps_tables_whole() {
+    let mut ui = open_text("a - b\n\n| x-y | b |\n| --- | --- |\n| 1 | - |\n");
+    ui.keys("ctrl-h");
+    ui.type_text("-");
+    ui.keys("tab ctrl-enter");
+    // The line under the header is left alone.
+    assert_eq!(edited(&mut ui), "a  b\n\n| xy | b |\n| --- | --- |\n| 1 |  |\n");
+    ui.keys("ctrl-a");
+    ui.type_text("|");
+    ui.keys("ctrl-enter");
+    assert_eq!(edited(&mut ui), "a  b\n\n| xy | b |\n| --- | --- |\n| 1 |  |\n");
+}
+
+#[test]
+fn finding_goes_along_with_tabs_and_views() {
+    let mut ui = open_text("fish\n\nmore fish\n");
+    fs::write(ui.dir.path().join("U.md"), "a fish\n").unwrap();
+    ui.wait(2100);
+    ui.keys("ctrl-f");
+    ui.type_text("fish");
+    assert_eq!(ui.found(), (1, 2));
+    ui.run(Cmd::OpenBeside("U.md".into()));
+    assert_eq!(ui.found(), (1, 1));
+    ui.shot("dark-find-split");
+    ui.run(Cmd::OtherSide);
+    assert_eq!(ui.found(), (1, 2));
+    // Both sides of one note change together.
+    ui.run(Cmd::OpenBeside("T.md".into()));
+    ui.keys("ctrl-h tab");
+    ui.type_text("cat");
+    ui.shot("dark-replace-split");
+    ui.keys("ctrl-enter");
+    assert_eq!(edited(&mut ui), "cat\n\nmore cat\n");
+    // Reading: finding works, replacing does not.
+    ui.keys("escape");
+    ui.run(Cmd::ToggleReading);
+    ui.keys("ctrl-h");
+    ui.type_text("cat");
+    assert_eq!(ui.found().1, 2);
+    ui.shot("dark-find-reading");
+    ui.keys("enter tab enter");
+    assert_eq!(edited(&mut ui), "cat\n\nmore cat\n");
+}
+
+#[test]
+fn vim_finds_with_the_bar_too() {
+    let mut ui = Ui::vim();
+    fs::write(ui.dir.path().join("T.md"), "one\ntwo three\n").unwrap();
+    ui.wait(2100);
+    ui.run(note("T.md"));
+    ui.press("<esc><space>s");
+    ui.type_text("three");
+    assert_eq!(ui.found(), (1, 1));
+    ui.keys("escape");
+    ui.press("x");
+    assert_eq!(edited(&mut ui), "one\ntwo hree\n");
+}
+
+#[test]
+fn notes_are_tagged_and_found_by_tag() {
+    let mut ui = Ui::new(false, true);
+    // Texts of its own, as the sample notes may be in use.
+    let before = "---\nstatus: draft\nseason: spring\n---\n\nBeds #garden\n".to_string();
+    fs::write(ui.dir.path().join("Ideas/Garden plan.md"), &before).unwrap();
+    fs::write(ui.dir.path().join("Welcome.md"), "Hello\n").unwrap();
+    ui.wait(2100);
+    ui.run(note("Ideas/Garden plan.md"));
+    ui.keys("ctrl-shift-t");
+    ui.type_text("todo");
+    ui.keys("enter");
+    // The list stays for the next one.
+    ui.type_text("Home/In spring");
+    ui.shot("dark-tag-picker");
+    ui.keys("enter escape");
+    ui.wait(600);
+    assert_eq!(ui.read("Ideas/Garden plan.md"), before.replacen("spring\n---", "spring\ntags: [todo, Home/In-spring]\n---", 1));
+
+    // One that is not open.
+    ui.run(Cmd::TagNote("Welcome.md".into()));
+    ui.type_text("todo");
+    ui.shot("dark-tag-picker-known");
+    ui.keys("enter escape");
+    assert!(ui.read("Welcome.md").starts_with("---\ntags: [todo]\n---\n"));
+
+    ui.run(Cmd::GoToTags);
+    ui.run(Cmd::ChooseTag("TODO".into(), false));
+    assert_eq!(ui.tagged(), ["Ideas/Garden plan.md", "Welcome.md"]);
+    ui.shot("dark-tags");
+    // Those that have both, also through the tag above.
+    ui.run(Cmd::ChooseTag("home".into(), true));
+    assert_eq!(ui.tagged(), ["Ideas/Garden plan.md"]);
+    ui.shot("dark-tags-both");
+    ui.run(Cmd::ToggleTheme);
+    ui.shot("light-tags-both");
+
+    // Taking a tag away can be undone, and without tags there are no properties left.
+    ui.run(Cmd::ToggleTag("Ideas/Garden plan.md".into(), "todo".into()));
+    assert!(ui.tagged().is_empty());
+    ui.run(Cmd::ToggleTag("Ideas/Garden plan.md".into(), "home/in-spring".into()));
+    assert_eq!(ui.read("Ideas/Garden plan.md"), before);
+    ui.keys("escape");
+    ui.click(900., 700., MouseButton::Left);
+    ui.keys("ctrl-z");
+    ui.wait(600);
+    assert!(ui.read("Ideas/Garden plan.md").contains("tags: [Home/In-spring]"));
+}
+
+#[test]
+fn tags_in_the_text_are_completed_and_kept() {
+    let mut ui = open_text("a #reading\n");
+    ui.keys("ctrl-end");
+    ui.type_text("b #rea");
+    ui.shot("dark-tag-completion");
+    ui.keys("enter");
+    ui.type_text(" c");
+    assert_eq!(edited(&mut ui), "a #reading\nb #reading c");
+    // What is written in the text is not taken out behind one's back.
+    ui.run(Cmd::ToggleTag("T.md".into(), "reading".into()));
+    assert_eq!(edited(&mut ui), "a #reading\nb #reading c");
+    // Clicking one shows its notes.
+    ui.run(Cmd::ToggleReading);
+    ui.run(Cmd::ToggleTag("Welcome.md".into(), "reading".into()));
+    ui.shot("dark-tag-in-text");
+    ui.click(397., 177., MouseButton::Left);
+    assert_eq!(ui.tagged(), ["T.md", "Welcome.md"]);
+}
+
+#[test]
+fn vim_walks_through_the_tags() {
+    let mut ui = Ui::vim();
+    for (name, tags) in [("A", "-x, -y"), ("B", "-x"), ("C", "-y")] {
+        fs::write(ui.dir.path().join(format!("{name}.md")), format!("---\ntags: [{tags}]\n---\n")).unwrap();
+    }
+    ui.wait(2100);
+    ui.run(note("Welcome.md"));
+    // These come before the tags of the sample notes.
+    ui.press("<esc><space>#");
+    ui.press("<cr>");
+    assert_eq!(ui.tagged(), ["A.md", "B.md"]);
+    ui.press("jv");
+    assert_eq!(ui.tagged(), ["A.md"]);
+    ui.press("v");
+    ui.shot("dark-vim-tags");
+    ui.press("klj<cr>");
+    assert_eq!(ui.open_now(), "B.md");
+}
+
+#[test]
+fn notes_with_a_tag_are_searched() {
+    let mut ui = Ui::vim();
+    let notes = [
+        ("Apple", "#fruit\n\nSweet, for the pie.\n"),
+        ("Lemon", "#fruit #sour\n\nNot sweet.\n\nAlso for a pie, sweet or not.\n"),
+        ("Pie chart", "#fruit\n"),
+        ("Sugar", "#sour\n\nSweet, but no fruit in a pie.\n"),
+    ];
+    for (name, text) in notes {
+        fs::write(ui.dir.path().join(format!("{name}.md")), text).unwrap();
+    }
+    ui.wait(2100);
+    ui.run(note("Welcome.md"));
+    ui.press("<esc><space>#");
+    ui.run(Cmd::ChooseTag("fruit".into(), false));
+    ui.shot("dark-tag-search-empty");
+    // The keys for searching search here once a tag is chosen.
+    ui.press("/");
+    ui.type_text("pie");
+    // In the text and in names, but only of notes with the tag.
+    assert_eq!(ui.tag_hits(), ["Apple.md", "Lemon.md", "Pie chart.md"]);
+    ui.shot("dark-tag-search");
+    // Narrowing down keeps the search, another tag starts anew.
+    ui.run(Cmd::ChooseTag("sour".into(), true));
+    assert_eq!(ui.tag_hits(), ["Lemon.md"]);
+    ui.run(Cmd::ChooseTag("sour".into(), true));
+    ui.press("<down>j<cr>");
+    assert_eq!(ui.open_now(), "Lemon.md");
+    ui.press("x");
+    ui.wait(600);
+    assert!(ui.read("Lemon.md").contains("Also for a ie,"));
+    ui.run(Cmd::ChooseTag("sour".into(), false));
+    assert!(ui.tag_hits().is_empty());
+    assert_eq!(ui.tagged(), ["Lemon.md", "Sugar.md"]);
+    // By mouse, and Enter opens the first.
+    ui.click(150., 523., MouseButton::Left);
+    ui.type_text("zzz");
+    ui.shot("dark-tag-search-nothing");
+    ui.keys("ctrl-a");
+    ui.type_text("no fruit");
+    ui.keys("enter");
+    assert_eq!(ui.open_now(), "Sugar.md");
+}
+
+#[test]
+fn searches_look_at_names_or_text() {
+    let mut ui = Ui::new(false, true);
+    for (name, text) in [("Quince", "#fruit\n"), ("Jam", "#fruit\n\nMade of quince.\n"), ("Tree", "A quince.\n")] {
+        fs::write(ui.dir.path().join(format!("{name}.md")), text).unwrap();
+    }
+    ui.wait(2100);
+    ui.run(note("Welcome.md"));
+    ui.keys("ctrl-shift-f");
+    ui.type_text("quince");
+    assert_eq!(ui.results(), ["Jam.md", "Quince.md", "Tree.md"]);
+    ui.shot("dark-search-both");
+    ui.keys("tab");
+    assert_eq!(ui.results(), ["Quince.md"]);
+    ui.shot("dark-search-names");
+    ui.keys("tab");
+    assert_eq!(ui.results(), ["Jam.md", "Tree.md"]);
+    // By mouse, which leaves the caret in the field.
+    ui.click(200., 94., MouseButton::Left);
+    assert_eq!(ui.results(), ["Quince.md"]);
+    ui.type_text("x");
+    assert!(ui.results().is_empty());
+
+    // The search within a tag has a choice of its own.
+    ui.run(Cmd::ChooseTag("fruit".into(), false));
+    ui.run(Cmd::GoToTags);
+    ui.click(150., 523., MouseButton::Left);
+    ui.type_text("quince");
+    assert_eq!(ui.tag_hits(), ["Jam.md", "Quince.md"]);
+    ui.keys("shift-tab");
+    assert_eq!(ui.tag_hits(), ["Jam.md"]);
+    ui.shot("dark-tag-search-text");
+    ui.run(Cmd::ToggleTheme);
+    ui.shot("light-tag-search-text");
+    ui.keys("shift-tab");
+    assert_eq!(ui.tag_hits(), ["Quince.md"]);
+    use rubsidian::settings::SearchIn::Names;
+    assert_eq!(ui.setting(|s| s.search_in), [Names, Names]);
+}
+
+#[test]
+fn the_notes_of_a_tag_can_be_made_higher() {
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = Ui::stored(config.path());
+    ui.run(note("Welcome.md"));
+    ui.run(Cmd::GoToTags);
+    ui.run(Cmd::ChooseTag("getting-started".into(), false));
+    ui.shot("dark-tag-notes");
+    // The line between them, see the screenshot.
+    ui.drag((150., 469.), (150., 300.));
+    let high = ui.setting(|s| s.tag_notes);
+    assert!((high - 520. / 780.).abs() < 0.01, "{high}");
+    ui.shot("dark-tag-notes-high");
+    // It is where it was let go of, and both parts always stay in view.
+    ui.drag((150., 300.), (150., 815.));
+    assert_eq!(ui.setting(|s| s.tag_notes), 0.1);
+    ui.shot("dark-tag-notes-low");
+    ui.drag((150., 680.), (150., 5.));
+    assert_eq!(ui.setting(|s| s.tag_notes), 0.9);
+    ui.shot("dark-tag-notes-highest");
+    ui.wait(2100);
+    let mut ui = ui.restart(config.path());
+    assert_eq!(ui.setting(|s| s.tag_notes), 0.9);
 }

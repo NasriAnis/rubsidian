@@ -60,7 +60,7 @@ fn format_rows(mut rows: Vec<Vec<String>>, indent: &str) -> String {
 
 impl Editor {
     /// Lines of the table around `line`, and its number of columns.
-    fn table_at(&self, line: usize) -> Option<(Range<usize>, usize)> {
+    pub(crate) fn table_at(&self, line: usize) -> Option<(Range<usize>, usize)> {
         let ctx = self.contexts.get(line).filter(|_| self.mode == Mode::Document)?;
         let Block::Table { columns } = ctx.block else { return None };
         Some((ctx.group.clone(), columns))
@@ -70,7 +70,7 @@ impl Editor {
         self.table_at(line).is_some_and(|(group, _)| line == group.start + 1)
     }
 
-    fn cell_range(&self, line: usize, column: usize) -> Range<usize> {
+    pub(crate) fn cell_range(&self, line: usize, column: usize) -> Range<usize> {
         let (start, src) = (self.starts[line], self.line_text(line));
         let cell = markdown::slots(src).get(column).map_or(src.len()..src.len(), |s| markdown::trim_cell(src, s));
         start + cell.start..start + cell.end
@@ -112,7 +112,7 @@ impl Editor {
         group.contains(&next).then_some(next)
     }
 
-    fn next_cell(&self, cell: &Cell, forward: bool) -> Option<(usize, usize)> {
+    pub(crate) fn next_cell(&self, cell: &Cell, forward: bool) -> Option<(usize, usize)> {
         let (_, columns) = self.table_at(cell.line)?;
         match forward {
             true if cell.column + 1 < columns => Some((cell.line, cell.column + 1)),
@@ -289,15 +289,7 @@ impl Editor {
         // On a line of its own, with an empty line on both sides.
         let line = self.line_of(self.head());
         let end = self.line_end(line);
-        let blank = |line: Option<usize>| {
-            line.filter(|l| *l < self.starts.len()).is_none_or(|l| self.line_text(l).trim().is_empty())
-        };
-        let before = match (blank(Some(line)), blank(line.checked_sub(1))) {
-            (true, true) => "",
-            (true, false) => "\n",
-            _ => "\n\n",
-        };
-        let after = if line + 1 == self.starts.len() || !blank(Some(line + 1)) { "\n" } else { "" };
+        let (before, after) = self.around_block(line);
         let table = "|     |     |\n| --- | --- |\n|     |     |";
         self.replace(end..end, &format!("{before}{table}{after}"), false, cx);
         self.go_cell(line + before.len(), 0, cx);
